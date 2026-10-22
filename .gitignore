@@ -1,0 +1,14 @@
+# 引擎与中间产物（每次运行重新生成，不入库）
+.tmp_*
+
+# 系统与编辑器杂物
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
+
+# 绝不入库：远端凭据、本地密钥
+*.key
+*.pem
+*.token
+.env

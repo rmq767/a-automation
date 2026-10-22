@@ -1,0 +1,12 @@
+# 统一按 LF 入库、LF 检出：本目录文件由引擎与自动化以 LF 写入，
+# 若让 git 在检出时转成 CRLF，每次触碰都会产生整文件假 diff，
+# 让「查是谁改了哪一行」这件事失效。
+* text=auto eol=lf
+
+*.mjs  text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
+
+# 明确不做任何二进制/文本转换的兜底
+*.png binary
+*.jpg binary
