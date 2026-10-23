@@ -32,8 +32,9 @@ const ledger = [];
   const j = arch.indexOf('\n## ', i);
   if (i > -1) for (const line of arch.slice(i, j > i ? j : i + 12000).split('\n')) {
     const c = line.split('|').map(x => x.trim());
-    if (c.length >= 8 && /^\d{4}-\d{2}-\d{2}$/.test(c[1]) && /^\d{6}$/.test(c[2]))
-      ledger.push({ date: c[1], code: c[2], action: c[3], size: c[4], amount: c[5], status: c[6], next: c[7] });
+    const d1 = (c[1] || '').replace(/\*/g, ''), d2 = (c[2] || '').replace(/\*/g, '');
+    if (c.length >= 8 && /^\d{4}-\d{2}-\d{2}$/.test(d1) && /^\d{6}$/.test(d2))
+      ledger.push({ date: d1, code: d2, action: c[3], size: c[4], amount: c[5], status: c[6], next: c[7] });
   }
 }
 
