@@ -291,7 +291,7 @@ const ndOf = (l) => (String(l.next).match(/\d{4}-\d{2}-\d{2}/) || [])[0] || null
 const isBuySide = (l) => /申购|买入/.test(String(l.action));
 const blocked = ledger.filter(l => isBuySide(l) && ndOf(l) && ndOf(l) > today).map(l => `${l.code}(${l.action}，下一笔最早 ${ndOf(l)})`);
 const redeemUnblocked = ledger.filter(l => !isBuySide(l) && ndOf(l) && ndOf(l) > today).map(l => `${l.code}(${l.action}，旧间隔至 ${ndOf(l)}→v1.4.4 起赎回不受间隔限制，仍需回报前置＋份额校验)`);
-const ndUnparsed = ledger.filter(l => !ndOf(l) && !/未执行|未提交|不适用|无限制/.test(l.status + ' ' + l.next)).map(l => l.code);
+const ndUnparsed = ledger.filter(l => isBuySide(l) && !ndOf(l) && !/未执行|未提交|不适用|无限制|不设间隔/.test(l.status + ' ' + l.next)).map(l => l.code);
 const uncertain = ledger.filter(l => l.status.includes('存疑')).map(l => l.code);
 
 const out = {
@@ -324,13 +324,15 @@ if (process.env.INTRADAY === '1' && out.clock.landed > '14:46:30' && out.clock.l
 if (src.quote.indexOf('腾讯') > -1) L.push('  ⚠️ 行情走腾讯备用源：**无量比字段**，Q1 放量判定只能使用「成交额 vs 近5日均额 >+20%」一条；两市成交额口径需标注「腾讯备用源，实时性未与东财交叉验证」');
 if (!boardOK) L.push('  ⚠️ 板块 f62 未获取到 → 按 §4：Q4 资金门判定为「无法验证」，S1 只能走价格-量能分支并记 S1±；「东财资金流中断」须写进 20:00 版补取清单');
 if (!navOK) L.push('  ⚠️ 有基金真实净值未取到 → 按 §4：现值改用上一交易日真实净值并标注「基准净值滞后」，**本轮动作只允许赎回，不允许申购**');
-L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜两市成交额 ${out.twoVolYi} 亿`);
+L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜两市成交额 ${out.twoVolYi} 亿（**口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警**）`);
 L.push(`[回撤] 30交易日 ${out.dd30trading.worst}%（带 ${out.dd30band.lo}~${out.dd30band.hi}，高点 ${out.dd30trading.peak}@${out.dd30trading.peakDate}）｜30自然日 ${out.dd22natural.worst}%｜>10% 只减不加：${out.dd30trading.worst < -10 ? '是' : '否'}`);
 L.push(`[额度] X(0.50)=${out.redeem50}｜X(0.45)=${out.redeem45}｜50%余量 ${out.b50}｜65%余量 ${out.b65}｜科技换仓 ${out.techSwap}｜科技新增 ${out.techNew}｜子弹上限 ${out.BULLET_CAP}`);
 L.push(`[撤销线] 回撤收敛回 −10% 需 E ≥ ${out.unblockE}（现 ${out.E}，差 ${+(out.unblockE - out.E).toFixed(0)} 元）`);
 if (blocked.length) L.push(`[台账屏蔽（v1.4.4：仅申购侧）] 申购间隔未满，本次不得再申购：${blocked.join('、')}`);
 if (redeemUnblocked.length) L.push(`[赎回已解禁（v1.4.4）] 以下标的的旧「下一笔最早日期」只约束申购，赎回可执行（前置＝上一笔回报已确认＋本笔份额 ≤ 台账核对值＋单笔 ≤ 现值 40%＋S ≤ 成熟额度 M）：${redeemUnblocked.join('、')}`);
-if (ndUnparsed.length) L.push(`  ⚠️ 台账在途委托的「下一笔同标的最早日期」读不出日期（${ndUnparsed.join('、')}）→ **这些标的没有被自动屏蔽**，报告必须人工核对 5 交易日间隔后再决定是否给同方向动作`);
+if (ndUnparsed.length) L.push(`  ⚠️ 台账**申购行**的「下一笔同标的最早日期」读不出日期（${ndUnparsed.join('、')}）→ 这些标的可能未被自动屏蔽，报告须人工核对 5 交易日间隔（**赎回行不再检查此列**：v1.4.4 起该间隔只约束申购）`);
+const stalePending = [...new Set(ledger.filter(l => !isBuySide(l) && /待确认|待到账/.test(l.status) && (new Date(today) - new Date(l.date)) / 864e5 <= 3).map(l => l.code))];
+if (stalePending.length) L.push(`  ⚠️ 台账近 3 日内有「待确认／待到账」的赎回行（${stalePending.join('、')}）→ **第一节份额可能尚未下调**（20:00 版按「等平台份额核对」策略会推迟改写）→ 报告必须并列「赎回前／赎回后」两套口径并取较小值出数；10-29 的 +12,762 元与 11-02 的 +4,520 元两次假缺口均由该滞后产生，其数值实为当日已赎金额本身`);
 if (uncertain.length) L.push(`[存疑待回报] 这些标的的在途委托状态未经用户确认：${uncertain.join('、')} → 动作前必须在傻瓜条里先问一句`);
 for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr}${v.coefWarn ? ' ⚠️β漂移>0.15 已改用兜底' : ''}${v.usedFb ? ' ⚠️回归失败用兜底' : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
 for (const cd in out.refs) { const r = out.refs[cd]; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${r.amtVs5dPct}%｜MA20 ${r.vma20}% MA120 ${r.vma120}%｜250低 ${r.min250prev} 创新低=${r.newLow} 连续新低 ${r.consecNewLowDays}日 累计 ${r.cumDrop3d}% → Q1替代触发=${r.q1Alt}｜距高点 ${r.vhigh250}%`); }
@@ -339,8 +341,9 @@ const dimTxt = Object.entries(out.refs).filter(([, r]) => r.dims).map(([cd, r]) 
   return `${cd} ${f(r.dims.trend)}${f(r.dims.volume)}${f(r.dims.momentum)}${f(r.dims.oscillator)}（MA5偏离${r.vma5}% MACD ${r.dif}/${r.dea}/柱${r.hist} ${r.histConverging ? '收敛' : '扩张'} ${r.macdCross} RSI${r.rsi14}）`;
 });
 L.push(`[多维度] 判读顺序=价｜量｜动能｜摆动（+为转正、−为未转正、?为数据缺失）；资金维由报告从方向候选池记录表填。${dimTxt.join(' ｜ ')}`);
-L.push(`[板块f62] ${Object.values(out.sect).map(v => `${v.f14}:${(v.f62 / 1e8).toFixed(2)}亿(${v.f3}%)`).join(' ') || '未获取到'}`);
+L.push(`[板块f62] ${Object.values(out.sect).map(v => `${v.f14}:${(v.f62 / 1e8).toFixed(2)}亿(f184 ${v.f184}%｜板块${v.f3}%)`).join(' ') || '未获取到'}`);
 L.push(`[趋势] 512480 分时 ${out.trend.n || 0} 根 ${out.trend.from || ''}→${out.trend.to || ''} 尾值 ${out.trend.tail || ''} ${out.trend.error || ''}`);
+if (out.board !== 'skipped' && !out.board.indIn.length) L.push('  ⚠️ 全市场行业/概念榜未取到（东财 clist 对本机全链路失效：带 ut 参数／82.push2／push2delay 均返回空，而同一时刻 ulist 正常 → 接口级失效、非解析 bug，2026-11-02 复现）→ 报告 ④ 须写「全市场榜＝未获取到」，资金流只用细分板块 f62／f184');
 console.log(L.join('\n'));
 if (out.board && out.board !== 'skipped') console.log('[榜单] 行业流入 ' + out.board.indIn.slice(0, 5).join(' ') + ' ｜ 行业流出 ' + out.board.indOut.slice(0, 5).join(' ') + '\n[榜单] 概念流入 ' + out.board.cptIn.slice(0, 5).join(' ') + ' ｜ 概念流出 ' + out.board.cptOut.slice(0, 5).join(' '));
 console.log('写入 .tmp_calc.json / .tmp_raw.json（交付后需删除）');
