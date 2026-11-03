@@ -236,7 +236,15 @@ for (const s in kl) {
   const m = n => arr.length < n ? null : +(arr.slice(-n).reduce((t, x) => t + x.c, 0) / n).toFixed(4);
   const w250 = a.slice(-251, -1), lows = w250.map(x => x.c);
   const prev3 = a.slice(-4, -1).map(x => x.c);
+  // ⚠️ consec 的口径＝「今日收盘低于前 3 日收盘的天数」，不是「连续创 250 日收盘新低天数」（2026-11-02 发现的字段语义缺陷，11-03 修注）
   let consec = 0; if (price !== null) for (const pv of prev3) if (price < pv) consec++;
+  // 真正口径：从最新一根往回数，逐日 vs 该日之前 250 根的最低收盘
+  let newLowStreak250 = 0;
+  for (let i = arr.length - 1; i >= Math.max(1, arr.length - 10); i--) {
+    const prior = arr.slice(Math.max(0, i - 250), i).map(x => x.c);
+    if (!prior.length) break;
+    if (arr[i].c < Math.min(...prior)) newLowStreak250++; else break;
+  }
   const amts = a.slice(-6, -1).map(x => x.amt).filter(x => x > 0);
   const avg5 = amts.length ? amts.reduce((t, x) => t + x, 0) / amts.length : null;
   const todayAmt = sn ? sn.f6 : null;
@@ -270,7 +278,7 @@ for (const s in kl) {
     ma20: m(20), ma120: m(120), vma20: price && m(20) ? +((price / m(20) - 1) * 100).toFixed(2) : null,
     vma120: price && m(120) ? +((price / m(120) - 1) * 100).toFixed(2) : null,
     min250prev: Math.min(...lows), newLow: price !== null && price < Math.min(...lows),
-    consecNewLowDays: consec, cumDrop3d: price && prev3.length ? +((price / a[a.length - 4].c - 1) * 100).toFixed(2) : null,
+    belowPrev3Days: consec, newLowStreak250, cumDrop3d: price && prev3.length ? +((price / a[a.length - 4].c - 1) * 100).toFixed(2) : null,
     h250: Math.max(...lows), vhigh250: price ? +((price / Math.max(...lows) - 1) * 100).toFixed(2) : null,
     avg5AmtYi: avg5 ? +(avg5 / 1e8).toFixed(2) : null,
     amtVs5dPct: avg5 && todayAmt ? +((todayAmt / avg5 - 1) * 100).toFixed(1) : null,
@@ -335,7 +343,7 @@ const stalePending = [...new Set(ledger.filter(l => !isBuySide(l) && /待确认|
 if (stalePending.length) L.push(`  ⚠️ 台账近 3 日内有「待确认／待到账」的赎回行（${stalePending.join('、')}）→ **第一节份额可能尚未下调**（20:00 版按「等平台份额核对」策略会推迟改写）→ 报告必须并列「赎回前／赎回后」两套口径并取较小值出数；10-29 的 +12,762 元与 11-02 的 +4,520 元两次假缺口均由该滞后产生，其数值实为当日已赎金额本身`);
 if (uncertain.length) L.push(`[存疑待回报] 这些标的的在途委托状态未经用户确认：${uncertain.join('、')} → 动作前必须在傻瓜条里先问一句`);
 for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr}${v.coefWarn ? ' ⚠️β漂移>0.15 已改用兜底' : ''}${v.usedFb ? ' ⚠️回归失败用兜底' : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
-for (const cd in out.refs) { const r = out.refs[cd]; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${r.amtVs5dPct}%｜MA20 ${r.vma20}% MA120 ${r.vma120}%｜250低 ${r.min250prev} 创新低=${r.newLow} 连续新低 ${r.consecNewLowDays}日 累计 ${r.cumDrop3d}% → Q1替代触发=${r.q1Alt}｜距高点 ${r.vhigh250}%`); }
+for (const cd in out.refs) { const r = out.refs[cd]; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${r.amtVs5dPct}%｜MA20 ${r.vma20}% MA120 ${r.vma120}%｜250低(前) ${r.min250prev} 今日创新低=${r.newLow} 连续创250日收盘新低 ${r.newLowStreak250}日｜低于前3日收盘 ${r.belowPrev3Days}日 3日累计 ${r.cumDrop3d}% → q1Alt=${r.q1Alt}（该字段仍按「低于前3日收盘≥3」构造，口径未改）｜距高点 ${r.vhigh250}%`); }
 const dimTxt = Object.entries(out.refs).filter(([, r]) => r.dims).map(([cd, r]) => {
   const f = v => v === true ? '+' : (v === false ? '−' : '?');
   return `${cd} ${f(r.dims.trend)}${f(r.dims.volume)}${f(r.dims.momentum)}${f(r.dims.oscillator)}（MA5偏离${r.vma5}% MACD ${r.dif}/${r.dea}/柱${r.hist} ${r.histConverging ? '收敛' : '扩张'} ${r.macdCross} RSI${r.rsi14}）`;
