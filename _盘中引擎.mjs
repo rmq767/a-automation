@@ -282,8 +282,9 @@ for (const s in kl) {
     h250: Math.max(...lows), vhigh250: price ? +((price / Math.max(...lows) - 1) * 100).toFixed(2) : null,
     avg5AmtYi: avg5 ? +(avg5 / 1e8).toFixed(2) : null,
     amtVs5dPct: avg5 && todayAmt ? +((todayAmt / avg5 - 1) * 100).toFixed(1) : null,
-    // Q1 替代触发：连续 ≥3 日创收盘新低 且 累计跌幅 >3%
-    q1Alt: consec >= 3 && price && prev3.length ? ((price / a[a.length - 4].c - 1) * 100 < -3) : false,
+    // Q1 替代触发：连续 ≥3 个交易日创收盘新低 且 3 日累计跌幅 >3%
+    // v4.9（2026-11-04 用户授权裁决）改读真口径 newLowStreak250；此前读 consec（＝「今日收盘低于前 3 日收盘的天数」）与字段语义不符，10-29／10-30 两轮曾据此误写「连续 3 日创收盘新低」（实算无一日创新低）。3 日／3% 阈值一字未改。
+    q1Alt: newLowStreak250 >= 3 && price && prev3.length ? ((price / a[a.length - 4].c - 1) * 100 < -3) : false,
     // 多维度读数（价/量/动能/摆动；资金维由报告从记录表填）
     ma5: m(5), vma5: price && m(5) ? +((price / m(5) - 1) * 100).toFixed(2) : null,
     dif: difA.length ? +difA[iL].toFixed(4) : null, dea: deaA.length ? +deaA[iL].toFixed(4) : null,
@@ -343,7 +344,7 @@ const stalePending = [...new Set(ledger.filter(l => !isBuySide(l) && /待确认|
 if (stalePending.length) L.push(`  ⚠️ 台账近 3 日内有「待确认／待到账」的赎回行（${stalePending.join('、')}）→ **第一节份额可能尚未下调**（20:00 版按「等平台份额核对」策略会推迟改写）→ 报告必须并列「赎回前／赎回后」两套口径并取较小值出数；10-29 的 +12,762 元与 11-02 的 +4,520 元两次假缺口均由该滞后产生，其数值实为当日已赎金额本身`);
 if (uncertain.length) L.push(`[存疑待回报] 这些标的的在途委托状态未经用户确认：${uncertain.join('、')} → 动作前必须在傻瓜条里先问一句`);
 for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr}${v.coefWarn ? ' ⚠️β漂移>0.15 已改用兜底' : ''}${v.usedFb ? ' ⚠️回归失败用兜底' : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
-for (const cd in out.refs) { const r = out.refs[cd]; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${r.amtVs5dPct}%｜MA20 ${r.vma20}% MA120 ${r.vma120}%｜250低(前) ${r.min250prev} 今日创新低=${r.newLow} 连续创250日收盘新低 ${r.newLowStreak250}日｜低于前3日收盘 ${r.belowPrev3Days}日 3日累计 ${r.cumDrop3d}% → q1Alt=${r.q1Alt}（该字段仍按「低于前3日收盘≥3」构造，口径未改）｜距高点 ${r.vhigh250}%`); }
+for (const cd in out.refs) { const r = out.refs[cd]; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${r.amtVs5dPct}%｜MA20 ${r.vma20}% MA120 ${r.vma120}%｜250低(前) ${r.min250prev} 今日创新低=${r.newLow} 连续创250日收盘新低 ${r.newLowStreak250}日｜低于前3日收盘 ${r.belowPrev3Days}日 3日累计 ${r.cumDrop3d}% → q1Alt=${r.q1Alt}（v4.9 起按 newLowStreak250≥3 真口径构造；低于前3日收盘天数仅辅助显示、不参与判级）｜距高点 ${r.vhigh250}%`); }
 const dimTxt = Object.entries(out.refs).filter(([, r]) => r.dims).map(([cd, r]) => {
   const f = v => v === true ? '+' : (v === false ? '−' : '?');
   return `${cd} ${f(r.dims.trend)}${f(r.dims.volume)}${f(r.dims.momentum)}${f(r.dims.oscillator)}（MA5偏离${r.vma5}% MACD ${r.dif}/${r.dea}/柱${r.hist} ${r.histConverging ? '收敛' : '扩张'} ${r.macdCross} RSI${r.rsi14}）`;
