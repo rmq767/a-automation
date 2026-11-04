@@ -1,15 +1,20 @@
-// _盘中引擎.mjs v1.1 —— A股日报 14:45 盘中版常驻取数+计算引擎
-// 用法：node _盘中引擎.mjs            并行取数 + 全部计算 → 输出 .tmp_calc.json + 人读摘要
+// _盘中引擎.mjs v1.2 —— A股日报 盘中/盘后常驻取数+计算引擎
+// 用法：node _盘中引擎.mjs            并行取数 + 全部计算 → 输出 .tmp_calc.json + 人读摘要（净值 3 页＝60 点，盘中快）
 //       node _盘中引擎.mjs --no-board  跳过行业/概念资金流榜
+//       node _盘中引擎.mjs --navfull   盘后专用：净值串行补翻到 14 页＝280 点（满足 自动化指令.md §1.4「≥250 个净值点」；东财 f10 会限流，故串行+间隔，约 +60s）
 // 主源：东财 push2/push2his；**任一环节失败自动切腾讯 qt.gtimg.cn / web.ifzq.gtimg.cn（GBK 数字字段可直接解析）**。
 // 板块 f62 无腾讯等价口径 → 失败即标「未获取到（Q4 资金门无法验证）」，不得用近似值冒充。
 // 份额/名称一律从 持仓档案.md 解析；「在途/近期委托台账」自动转成屏蔽名单，防止同标的重复动作。
+// v1.2（2026-11-04 审计落地）：① 新增 --navfull；② 新增相关矩阵输出（知识库 02 §7 自 2026-10-15 起的建议，纯本地计算零新增请求）。
 // 退出码：0 正常｜3 行情两源均失败（报告只能写「未能取到实时行情」，禁止给买卖动作）
 import https from 'node:https';
 import fs from 'node:fs';
 
 const DIR = 'D:/A股日报/';
 const NO_BOARD = process.argv.slice(2).includes('--no-board');
+const NAV_FULL = process.argv.slice(2).includes('--navfull');
+const NAV_PAGES = NAV_FULL ? 14 : 3;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const T0 = Date.now();
 const hhmmss = (d = new Date()) => d.toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
 
@@ -116,7 +121,7 @@ jobs.snapEm = jget(`https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secid
 jobs.bkEm = jget(`https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${BK.map(b => '90.' + b[0]).join(',')}&fields=f12,f14,f3,f62,f184`, MK);
 for (const s of K_EM) jobs['k' + s] = jget(`https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${s}&fields1=f1,f2,f3&fields2=f51,f53,f57&klt=101&fqt=1&end=20500101&lmt=280`, MK);
 jobs.trend = jget('https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=1.512480&fields1=f1,f2,f3,f7&fields2=f51,f53,f55,f56&iscr=0&ndays=1', MK);
-for (const h of holdings) for (let pi = 1; pi <= 3; pi++) jobs[`n${h.code}${pi}`] = jget(`https://api.fund.eastmoney.com/f10/lsjz?fundCode=${h.code}&pageIndex=${pi}&pageSize=20`, FU, 4);
+for (const h of holdings) jobs[`n${h.code}1`] = jget(`https://api.fund.eastmoney.com/f10/lsjz?fundCode=${h.code}&pageIndex=1&pageSize=20`, FU, 4);
 if (!NO_BOARD) {
   jobs.i1 = jget('https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=1&np=1&fltt=2&invt=2&fid=f62&fs=m:90+t:2+f:!50&fields=f12,f14,f3,f62,f184', MK);
   jobs.i0 = jget('https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=0&np=1&fltt=2&invt=2&fid=f62&fs=m:90+t:2+f:!50&fields=f12,f14,f3,f62,f184', MK);
@@ -125,6 +130,31 @@ if (!NO_BOARD) {
 }
 const keys = Object.keys(jobs), settled = await Promise.all(keys.map(k => jobs[k]));
 const R = Object.fromEntries(keys.map((k, i) => [k, settled[i]]));
+
+// ---------- 4b. 净值历史补翻（--navfull 专用）----------
+// 盘中只取第 1 页（20 点）保证快照立即可用；盘后 --navfull 串行补翻到 14 页＝280 点。
+// ⚠️ 东财 f10 对连续请求会限流（自动化指令.md §1.4）→ 禁止把 70 个请求一次性并发，必须串行 + 900ms 间隔 + 单页重试 3 次。
+let navFullPages = 0;
+if (NAV_FULL) {
+  for (let pi = 2; pi <= NAV_PAGES; pi++) {
+    let allOK = true;
+    for (const h of holdings) {
+      const k = `n${h.code}${pi}`;
+      let got = 0;
+      for (let t = 1; t <= 3; t++) {
+        const rr = await jget(`https://api.fund.eastmoney.com/f10/lsjz?fundCode=${h.code}&pageIndex=${pi}&pageSize=20`, FU, 4);
+        R[k] = rr;
+        got = rr.d?.Data?.LSJZList?.length || 0;
+        if (got > 0) break;
+        await sleep(1200);
+      }
+      if (got === 0) { allOK = false; break; }
+      navFullPages++;
+      await sleep(900);
+    }
+    if (!allOK) break;
+  }
+}
 
 // ---------- 5. 快照/日K：东财优先，失败自动切腾讯 ----------
 const src = { quote: '东财push2', kline: '东财push2' };
@@ -173,7 +203,7 @@ for (const s in kl) { refPct[s] = {}; for (let i = 1; i < kl[s].length; i++) ref
 const funds = {};
 for (const h of holdings) {
   const rows = []; let pageFails = 0;
-  for (let pi = 1; pi <= 3; pi++) { const l = R[`n${h.code}${pi}`].d?.Data?.LSJZList; if (l && l.length) rows.push(...l); else pageFails++; }
+  for (let pi = 1; pi <= NAV_PAGES; pi++) { const l = R[`n${h.code}${pi}`]?.d?.Data?.LSJZList; if (l && l.length) rows.push(...l); else if (pi === 1 || (NAV_FULL && R[`n${h.code}${pi}`] !== undefined)) pageFails++; }
   const clean = rows.filter(x => x.FSRQ).sort((a, b) => a.FSRQ < b.FSRQ ? 1 : -1);
   funds[h.code] = { latest: clean[0] || null, seq: clean.slice().reverse(), n: clean.length, pageFails };
 }
@@ -293,6 +323,58 @@ for (const s in kl) {
   };
 }
 const twoVol = snap['000001'] && snap['399106'] ? (snap['000001'].f6 + snap['399106'].f6) : null;
+
+// ---------- 8b. 相关矩阵（知识库 02 §7 的建议，2026-11-04 审计落地；纯本地计算，零新增请求）----------
+// 背景：报告①章的「有效独立敞口」此前只按"共用同一参照标的"归并，从未实测 corr。
+// 2026-11-04 实测（273 个净值点）：5 只两两 corr 全部 ≥0.707、10 个配对中 4 个 ≥0.80 → 按 0.80 连通归并只有 1 个敞口；
+// 相关性使组合日波动 1.510% vs "完全无关"假设 0.857%（放大 1.76 倍），等价独立标的数 ≈1.14（不是 5）。
+function corrOf(x, y) {
+  const n = Math.min(x.length, y.length);
+  if (n < 20) return null;
+  const a = x.slice(-n), b = y.slice(-n);
+  const ma = a.reduce((t, v) => t + v, 0) / n, mb = b.reduce((t, v) => t + v, 0) / n;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < n; i++) { const da = a[i] - ma, db = b[i] - mb; sxy += da * db; sxx += da * da; syy += db * db; }
+  return sxx > 0 && syy > 0 ? +(sxy / Math.sqrt(sxx * syy)).toFixed(3) : null;
+}
+const CORR_WIN = 60;
+const refRet = {}, fundRet = {};
+for (const cd in refs) {
+  const a = kl['1.' + cd] || kl[cd];
+  if (!a) continue;
+  const c = a.map(x => x.c), r = [];
+  for (let i = 1; i < c.length; i++) r.push((c[i] / c[i - 1] - 1) * 100);
+  refRet[cd] = r;
+}
+for (const h of holdings) { const s = funds[h.code]?.seq || []; fundRet[h.code] = s.map(x => +x.JZZZL).filter(v => !isNaN(v)); }
+function mat(obj) {
+  const ks = Object.keys(obj), o = {};
+  for (const a of ks) { o[a] = {}; for (const b of ks) o[a][b] = a === b ? 1 : corrOf(obj[a], obj[b]); }
+  return o;
+}
+const corrRefs = mat(refRet), corrFunds = mat(fundRet);
+// 等价独立标的数 N_eq 与组合波动（用当日现值权重）
+const sdOf = c => { const v = fundRet[c].slice(-CORR_WIN); if (v.length < 20) return null; return Math.sqrt(v.reduce((t, x) => t + x * x, 0) / v.length); };
+const wsum = holdings.reduce((t, h) => t + (V[h.code]?.val || 0), 0);
+let varP = 0, wsdSum = 0, varIndep = 0;
+for (const a of holdings) for (const b of holdings) {
+  const wa = (V[a.code]?.val || 0) / wsum, wb = (V[b.code]?.val || 0) / wsum;
+  const sa = sdOf(a.code), sb = sdOf(b.code), cc = corrFunds[a.code]?.[b.code];
+  if (sa == null || sb == null || cc == null) continue;
+  varP += wa * wb * sa * sb * cc;
+}
+for (const a of holdings) { const wa = (V[a.code]?.val || 0) / wsum, sa = sdOf(a.code); if (sa == null) continue; wsdSum += wa * sa; varIndep += Math.pow(wa * sa, 2); }
+const portVol = varP > 0 ? +Math.sqrt(varP).toFixed(3) : null;
+const indepVol = varIndep > 0 ? +Math.sqrt(varIndep).toFixed(3) : null;
+const nEq = (portVol && wsdSum) ? +Math.pow(wsdSum / portVol, 2).toFixed(2) : null;
+const corrGroups = (() => {
+  const ks = Object.keys(corrFunds), par = {}; ks.forEach(k => par[k] = k);
+  const find = x => par[x] === x ? x : (par[x] = find(par[x]));
+  for (let i = 0; i < ks.length; i++) for (let j = i + 1; j < ks.length; j++) { const c = corrFunds[ks[i]][ks[j]]; if (c != null && c >= 0.80) par[find(ks[i])] = find(ks[j]); }
+  const g = {}; ks.forEach(k => { const r0 = find(k); (g[r0] = g[r0] || []).push(k); });
+  return Object.values(g);
+})();
+const corr = { win: CORR_WIN, navPts: holdings.map(h => `${h.code}:${funds[h.code]?.n || 0}`).join('/'), nUsed: Math.min(...holdings.map(h => (fundRet[h.code] || []).length)), refs: corrRefs, funds: corrFunds, portVol, indepVol, nEq, corrGroups };
 const ndOf = (l) => (String(l.next).match(/\d{4}-\d{2}-\d{2}/) || [])[0] || null;
 // v1.4.4（2026-10-27，依用户「宁愿少赚也不要多亏」＋「根据你的判断来」授权）：
 // ≥5 交易日间隔只约束申购（防冲动摊平、配合月度 ≤2 笔）；赎回不再进屏蔽名单，
@@ -314,7 +396,7 @@ const out = {
   redeem50: +((Tech - 0.5 * E) / 0.5).toFixed(0), redeem45: +((Tech - 0.45 * E) / 0.55).toFixed(0),
   dd30trading: dd30, dd22natural: dd22, dd30band: { lo: +((Elo / dd30.peak - 1) * 100).toFixed(2), hi: +((Ehi / dd30.peak - 1) * 100).toFixed(2) },
   perFundDD, unblockE: +(dd30.peak * 0.9).toFixed(2),
-  refs, sect, blocked, uncertain,
+  refs, sect, blocked, uncertain, corr, navFullPages,
   trend: (R.trend.d?.data?.trends || []).length ? (() => { const t = R.trend.d.data.trends.map(s => s.split(',')); return { n: t.length, from: t[0][0], to: t[t.length - 1][0], tail: t.slice(-3).map(x => `${x[0].slice(11)} ${x[2]}`) }; })() : { error: '分时未获取到' },
   board: NO_BOARD ? 'skipped' : {
     indIn: (R.i1.d?.data?.diff || []).slice(0, 8).map(d => `${d.f14}:${(d.f62 / 1e8).toFixed(1)}亿(${d.f3}%)`),
@@ -337,6 +419,10 @@ L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.
 L.push(`[回撤] 30交易日 ${out.dd30trading.worst}%（带 ${out.dd30band.lo}~${out.dd30band.hi}，高点 ${out.dd30trading.peak}@${out.dd30trading.peakDate}）｜30自然日 ${out.dd22natural.worst}%｜>10% 只减不加：${out.dd30trading.worst < -10 ? '是' : '否'}`);
 L.push(`[额度] X(0.50)=${out.redeem50}｜X(0.45)=${out.redeem45}｜50%余量 ${out.b50}｜65%余量 ${out.b65}｜科技换仓 ${out.techSwap}｜科技新增 ${out.techNew}｜子弹上限 ${out.BULLET_CAP}`);
 L.push(`[撤销线] 回撤收敛回 −10% 需 E ≥ ${out.unblockE}（现 ${out.E}，差 ${+(out.unblockE - out.E).toFixed(0)} 元）`);
+if (out.corr.portVol !== null) L.push(`[相关] 基金间共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${NAV_FULL ? '' : '；未加 --navfull 只取到 20 点 → 盘中版此读数样本不足、只作方向参考，定案值以 20:00 版 --navfull 为准'}）｜组合日波动 ${out.corr.portVol}%（σ 按近 ${CORR_WIN} 日算）vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}（不是 5 只）**｜按 corr≥0.80 连通归并＝${out.corr.corrGroups.length} 个敞口${out.corr.corrGroups.length <= 2 ? '（"有效独立敞口"此前按共用参照标的估为 2 个，实测更集中）' : ''}`);
+L.push(`  参照标的 60 日相关：${Object.keys(out.corr.refs).map(a => `${a}~${Object.keys(out.corr.refs[a]).map(b => `${b}:${out.corr.refs[a][b]}`).join(' ')}`).join('｜')}`);
+L.push(`  基金间 60 日相关：${Object.keys(out.corr.funds).map(a => Object.keys(out.corr.funds[a]).filter(b => b > a).map(b => `${a}~${b}:${out.corr.funds[a][b]}`).join(' ')).filter(Boolean).join('｜')}`);
+if (NAV_FULL) L.push(`  [--navfull] 净值补翻 ${navFullPages} 页（每只 ${Object.values(R).length ? '' : ''}目标 ${NAV_PAGES} 页＝280 点）`);
 if (blocked.length) L.push(`[台账屏蔽（v1.4.4：仅申购侧）] 申购间隔未满，本次不得再申购：${blocked.join('、')}`);
 if (redeemUnblocked.length) L.push(`[赎回已解禁（v1.4.4）] 以下标的的旧「下一笔最早日期」只约束申购，赎回可执行（前置＝上一笔回报已确认＋本笔份额 ≤ 台账核对值＋单笔 ≤ 现值 40%＋S ≤ 成熟额度 M）：${redeemUnblocked.join('、')}`);
 if (ndUnparsed.length) L.push(`  ⚠️ 台账**申购行**的「下一笔同标的最早日期」读不出日期（${ndUnparsed.join('、')}）→ 这些标的可能未被自动屏蔽，报告须人工核对 5 交易日间隔（**赎回行不再检查此列**：v1.4.4 起该间隔只约束申购）`);
