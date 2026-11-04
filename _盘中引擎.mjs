@@ -327,32 +327,40 @@ const twoVol = snap['000001'] && snap['399106'] ? (snap['000001'].f6 + snap['399
 // ---------- 8b. 相关矩阵（知识库 02 §7 的建议，2026-11-04 审计落地；纯本地计算，零新增请求）----------
 // 背景：报告①章的「有效独立敞口」此前只按"共用同一参照标的"归并，从未实测 corr。
 // 2026-11-04 实测（273 个净值点）：5 只两两 corr 全部 ≥0.707、10 个配对中 4 个 ≥0.80 → 按 0.80 连通归并只有 1 个敞口；
-// 相关性使组合日波动 1.510% vs "完全无关"假设 0.857%（放大 1.76 倍），等价独立标的数 ≈1.14（不是 5）。
-function corrOf(x, y) {
-  const n = Math.min(x.length, y.length);
-  if (n < 20) return null;
-  const a = x.slice(-n), b = y.slice(-n);
-  const ma = a.reduce((t, v) => t + v, 0) / n, mb = b.reduce((t, v) => t + v, 0) / n;
-  let sxy = 0, sxx = 0, syy = 0;
-  for (let i = 0; i < n; i++) { const da = a[i] - ma, db = b[i] - mb; sxy += da * db; sxx += da * da; syy += db * db; }
-  return sxx > 0 && syy > 0 ? +(sxy / Math.sqrt(sxx * syy)).toFixed(3) : null;
-}
+// 相关性使组合日波动 1.479% vs "完全无关"假设 0.808%（放大 1.83 倍），等价独立标的数 ≈1.07（不是 5）。
 const CORR_WIN = 60;
-const refRet = {}, fundRet = {};
+const refRet = {}, refDates = {}, fundRet = {}, fundDates = {};
 for (const cd in refs) {
   const a = kl['1.' + cd] || kl[cd];
   if (!a) continue;
-  const c = a.map(x => x.c), r = [];
-  for (let i = 1; i < c.length; i++) r.push((c[i] / c[i - 1] - 1) * 100);
-  refRet[cd] = r;
+  const r = [], ds = [];
+  for (let i = 1; i < a.length; i++) { r.push((a[i].c / a[i - 1].c - 1) * 100); ds.push(a[i].d); }
+  refRet[cd] = r; refDates[cd] = ds;
 }
-for (const h of holdings) { const s = funds[h.code]?.seq || []; fundRet[h.code] = s.map(x => +x.JZZZL).filter(v => !isNaN(v)); }
-function mat(obj) {
+for (const h of holdings) {
+  const s = (funds[h.code]?.seq || []).filter(x => x.JZZZL !== '' && x.JZZZL != null && !isNaN(+x.JZZZL));
+  fundDates[h.code] = s.map(x => x.FSRQ);
+  fundRet[h.code] = s.map(x => +x.JZZZL);
+}
+// ⚠️ 2026-11-04 审计修正：原 corrOf 直接按数组位置对齐，当某只基金当日净值未出（如 007045 滞后一日）时
+// 会造成整条序列错位一日 → 002987~007045 曾读出 −0.146（真实值 +0.977）。改为按 FSRQ 日期对齐后取共同日期。
+function corrOfAligned(ca, da, cb, db) {
+  const mb = new Map(db.map((d, i) => [d, cb[i]]));
+  const xs = [], ys = [];
+  for (let i = 0; i < da.length; i++) { const y = mb.get(da[i]); if (y !== undefined) { xs.push(ca[i]); ys.push(y); } }
+  const n = xs.length;
+  if (n < 20) return null;
+  const ma = xs.reduce((t, v) => t + v, 0) / n, mbb = ys.reduce((t, v) => t + v, 0) / n;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < n; i++) { const da2 = xs[i] - ma, db2 = ys[i] - mbb; sxy += da2 * db2; sxx += da2 * da2; syy += db2 * db2; }
+  return sxx > 0 && syy > 0 ? +(sxy / Math.sqrt(sxx * syy)).toFixed(3) : null;
+}
+function mat(obj, dates) {
   const ks = Object.keys(obj), o = {};
-  for (const a of ks) { o[a] = {}; for (const b of ks) o[a][b] = a === b ? 1 : corrOf(obj[a], obj[b]); }
+  for (const a of ks) { o[a] = {}; for (const b of ks) o[a][b] = a === b ? 1 : corrOfAligned(obj[a], dates[a], obj[b], dates[b]); }
   return o;
 }
-const corrRefs = mat(refRet), corrFunds = mat(fundRet);
+const corrRefs = mat(refRet, refDates), corrFunds = mat(fundRet, fundDates);
 // 等价独立标的数 N_eq 与组合波动（用当日现值权重）
 const sdOf = c => { const v = fundRet[c].slice(-CORR_WIN); if (v.length < 20) return null; return Math.sqrt(v.reduce((t, x) => t + x * x, 0) / v.length); };
 const wsum = holdings.reduce((t, h) => t + (V[h.code]?.val || 0), 0);
