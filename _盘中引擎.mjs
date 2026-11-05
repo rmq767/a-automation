@@ -1,4 +1,4 @@
-// _盘中引擎.mjs v1.2 —— A股日报 盘中/盘后常驻取数+计算引擎
+// _盘中引擎.mjs v1.3 —— A股日报 盘中/盘后常驻取数+计算引擎
 // 用法：node _盘中引擎.mjs            并行取数 + 全部计算 → 输出 .tmp_calc.json + 人读摘要（净值 3 页＝60 点，盘中快）
 //       node _盘中引擎.mjs --no-board  跳过行业/概念资金流榜
 //       node _盘中引擎.mjs --navfull   盘后专用：净值串行补翻到 14 页＝280 点（满足 自动化指令.md §1.4「≥250 个净值点」；东财 f10 会限流，故串行+间隔，约 +60s）
@@ -6,6 +6,8 @@
 // 板块 f62 无腾讯等价口径 → 失败即标「未获取到（Q4 资金门无法验证）」，不得用近似值冒充。
 // 份额/名称一律从 持仓档案.md 解析；「在途/近期委托台账」自动转成屏蔽名单，防止同标的重复动作。
 // v1.2（2026-11-04 审计落地）：① 新增 --navfull；② 新增相关矩阵输出（知识库 02 §7 自 2026-10-15 起的建议，纯本地计算零新增请求）。
+// v1.3（2026-11-05 20:00 版修洞，**未改任何阈值与公式**）：`[回撤]` 行原把「近 30 交易日窗口内最差（谷值）」打在行首并用作 >10% 只减不加的判据，
+//   而报告的头条数与 `[撤销线]`（peak×0.9）用的都是**今日读数** → 两套口径混用会把谷值 −19.07% 抄成当日回撤；现行首＝今日读数、谷值单列并标注禁止抄录，判据改用今日读数，另加 22 交易日对照口径的今日读数 dd22cur。
 // 退出码：0 正常｜3 行情两源均失败（报告只能写「未能取到实时行情」，禁止给买卖动作）
 import https from 'node:https';
 import fs from 'node:fs';
@@ -403,6 +405,7 @@ const out = {
   b50: +(0.5 * TOT - E).toFixed(0), b65: +(0.65 * TOT - E).toFixed(0), techSwap: +(0.65 * E - Tech).toFixed(0), techNew: +((0.65 * E - Tech) / 0.35).toFixed(0),
   redeem50: +((Tech - 0.5 * E) / 0.5).toFixed(0), redeem45: +((Tech - 0.45 * E) / 0.55).toFixed(0),
   dd30trading: dd30, dd22natural: dd22, dd30band: { lo: +((Elo / dd30.peak - 1) * 100).toFixed(2), hi: +((Ehi / dd30.peak - 1) * 100).toFixed(2) },
+  dd22cur: +((Elo / dd22.peak - 1) * 100).toFixed(2),
   perFundDD, unblockE: +(dd30.peak * 0.9).toFixed(2),
   refs, sect, blocked, uncertain, corr, navFullPages,
   trend: (R.trend.d?.data?.trends || []).length ? (() => { const t = R.trend.d.data.trends.map(s => s.split(',')); return { n: t.length, from: t[0][0], to: t[t.length - 1][0], tail: t.slice(-3).map(x => `${x[0].slice(11)} ${x[2]}`) }; })() : { error: '分时未获取到' },
@@ -424,7 +427,7 @@ if (src.quote.indexOf('腾讯') > -1) L.push('  ⚠️ 行情走腾讯备用源�
 if (!boardOK) L.push('  ⚠️ 板块 f62 未获取到 → 按 §4：Q4 资金门判定为「无法验证」，S1 只能走价格-量能分支并记 S1±；「东财资金流中断」须写进 20:00 版补取清单');
 if (!navOK) L.push('  ⚠️ 有基金真实净值未取到 → 按 §4：现值改用上一交易日真实净值并标注「基准净值滞后」，**本轮动作只允许赎回，不允许申购**');
 L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜两市成交额 ${out.twoVolYi} 亿（**口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警**）`);
-L.push(`[回撤] 30交易日 ${out.dd30trading.worst}%（带 ${out.dd30band.lo}~${out.dd30band.hi}，高点 ${out.dd30trading.peak}@${out.dd30trading.peakDate}）｜30自然日 ${out.dd22natural.worst}%｜>10% 只减不加：${out.dd30trading.worst < -10 ? '是' : '否'}`);
+L.push(`[回撤] **今日读数（判级用）30交易日 ${out.dd30band.lo}%**（估算带 ${out.dd30band.lo}~${out.dd30band.hi}，窗口高点 ${out.dd30trading.peak}@${out.dd30trading.peakDate}；⚠️ 窗口内最差 ${out.dd30trading.worst}%@${out.dd30trading.trough}＝历史谷值，**不是今日回撤，禁止抄作现值**）｜对照口径 30自然日≈22交易日 今日 ${out.dd22cur}%（窗口最差 ${out.dd22natural.worst}%@${out.dd22natural.trough}）｜>10% 只减不加（按今日读数判定，与 [撤销线] 同口径）：${out.dd30band.lo < -10 ? '是' : '否'}${out.dd30trading.worst < -10 ? '｜注：窗口内曾破 10%' : ''}`);
 L.push(`[额度] X(0.50)=${out.redeem50}｜X(0.45)=${out.redeem45}｜50%余量 ${out.b50}｜65%余量 ${out.b65}｜科技换仓 ${out.techSwap}｜科技新增 ${out.techNew}｜子弹上限 ${out.BULLET_CAP}`);
 L.push(`[撤销线] 回撤收敛回 −10% 需 E ≥ ${out.unblockE}（现 ${out.E}，差 ${+(out.unblockE - out.E).toFixed(0)} 元）`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${NAV_FULL ? '' : '；未加 --navfull 只取到 20 点 → 盘中版此读数样本不足、只作方向参考，定案值以 20:00 版 --navfull 为准'}）｜组合日波动 ${out.corr.portVol}%（σ 按近 ${CORR_WIN} 日算）vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}（不是 5 只）**｜按 corr≥0.80 连通归并＝${out.corr.corrGroups.length} 个敞口${out.corr.corrGroups.length <= 2 ? '（"有效独立敞口"此前按共用参照标的估为 2 个，实测更集中）' : ''}`);
