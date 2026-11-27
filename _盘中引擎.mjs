@@ -124,6 +124,8 @@ jobs.bkEm = jget(`https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=
 for (const s of K_EM) jobs['k' + s] = jget(`https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${s}&fields1=f1,f2,f3&fields2=f51,f53,f57&klt=101&fqt=1&end=20500101&lmt=280`, MK);
 jobs.trend = jget('https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=1.512480&fields1=f1,f2,f3,f7&fields2=f51,f53,f55,f56&iscr=0&ndays=1', MK);
 for (const h of holdings) jobs[`n${h.code}1`] = jget(`https://api.fund.eastmoney.com/f10/lsjz?fundCode=${h.code}&pageIndex=1&pageSize=20`, FU, 4);
+// §1.4 宽基定投：沪深300 估值分位（蛋卷，T-1；失败→报告中定投当日不投）
+jobs.evaHs300 = jget('https://danjuanfunds.com/djapi/index_eva/detail/SH000300', { Referer: 'https://danjuanfunds.com/' });
 if (!NO_BOARD) {
   jobs.i1 = jget('https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=1&np=1&fltt=2&invt=2&fid=f62&fs=m:90+t:2+f:!50&fields=f12,f14,f3,f62,f184', MK);
   jobs.i0 = jget('https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=0&np=1&fltt=2&invt=2&fid=f62&fs=m:90+t:2+f:!50&fields=f12,f14,f3,f62,f184', MK);
@@ -389,11 +391,32 @@ const ndOf = (l) => (String(l.next).match(/\d{4}-\d{2}-\d{2}/) || [])[0] || null
 // v1.4.4（2026-10-27，依用户「宁愿少赚也不要多亏」＋「根据你的判断来」授权）：
 // ≥5 交易日间隔只约束申购（防冲动摊平、配合月度 ≤2 笔）；赎回不再进屏蔽名单，
 // 改由报告层执行两条替代前置＝「回报前置（状态不得为存疑/未回报）」＋「份额实数校验（S ≤ 台账交叉核对值）」。
-const isBuySide = (l) => /申购|买入/.test(String(l.action));
+const isBuySide = (l) => /申购|买入/.test(String(l.action)) && !/定投/.test(String(l.action));
 const blocked = ledger.filter(l => isBuySide(l) && ndOf(l) && ndOf(l) > today).map(l => `${l.code}(${l.action}，下一笔最早 ${ndOf(l)})`);
 const redeemUnblocked = ledger.filter(l => !isBuySide(l) && ndOf(l) && ndOf(l) > today).map(l => `${l.code}(${l.action}，旧间隔至 ${ndOf(l)}→v1.4.4 起赎回不受间隔限制，仍需回报前置＋份额校验)`);
 const ndUnparsed = ledger.filter(l => isBuySide(l) && !ndOf(l) && !/未执行|未提交|不适用|无限制|不设间隔/.test(l.status + ' ' + l.next)).map(l => l.code);
 const uncertain = ledger.filter(l => l.status.includes('存疑')).map(l => l.code);
+
+// ---------- §1.4 宽基定投：估值分位分档（蛋卷 SH000300，T-1 口径）----------
+const evaRaw = (R.evaHs300 && R.evaHs300.d && R.evaHs300.d.result_code === 0) ? R.evaHs300.d.data : null;
+const evaTier = p => p >= 0.75 ? { n: '暂停', a: 0 } : p >= 0.50 ? { n: '半额', a: 200 } : p >= 0.25 ? { n: '正常', a: 400 } : p >= 0.10 ? { n: '加倍', a: 800 } : { n: '三倍', a: 1200 };
+let evaOut;
+if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaRaw.pe_percentile)) {
+  evaOut = { ok: false, err: R.evaHs300 ? (R.evaHs300.err || 'result_code≠0/字段缺失') : '未取到' };
+} else {
+  const pbPct = +evaRaw.pb_percentile, pePct = +evaRaw.pe_percentile;
+  const pbT = evaTier(pbPct), peT = evaTier(pePct);
+  let amt = pbT.a, note = '';
+  if (pePct >= 0.75 && amt > 400) { amt = 400; note += '｜PE 分位≥75% → 上限 400'; }
+  if (Math.abs(pePct - pbPct) > 0.30) { amt = Math.round((pbT.a + peT.a) / 2 / 100) * 100; note = `PE/PB 背离 ${(Math.abs(pePct - pbPct) * 100).toFixed(1)}pp → 取两档中位`; }
+  const y = String(today).slice(0, 4);
+  let fullDate = /^\d{2}-\d{2}$/.test(String(evaRaw.date)) ? `${y}-${evaRaw.date}` : String(evaRaw.date);
+  if (fullDate > String(today)) fullDate = `${+y - 1}-${evaRaw.date}`;
+  const prevTD = (typeof kl !== 'undefined' && kl['1.510300'] && kl['1.510300'].length >= 2) ? kl['1.510300'].slice(-2)[0].d : null;
+  const stale = prevTD ? (fullDate < prevTD) : ((new Date(today) - new Date(fullDate)) / 864e5 > 7);
+  evaOut = { ok: !stale, stale, pb: pbPct, pe: pePct, peVal: evaRaw.pe, pbVal: evaRaw.pb, date: evaRaw.date, fullDate, pbTier: pbT.n, peTier: peT.n, amount: amt, note };
+  if (stale) evaOut.err = `数据日期 ${fullDate} 早于 T-3`;
+}
 
 const out = {
   clock: { start: hhmmss(new Date(T0)), landed: hhmmss(), fetchSec: +((Date.now() - T0) / 1000).toFixed(1), todayKlineDate: today, snapshotTs: snap['510300']?.f124 ? new Date(snap['510300'].f124 * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : null },
@@ -407,7 +430,7 @@ const out = {
   dd30trading: dd30, dd22natural: dd22, dd30band: { lo: +((Elo / dd30.peak - 1) * 100).toFixed(2), hi: +((Ehi / dd30.peak - 1) * 100).toFixed(2) },
   dd22cur: +((Elo / dd22.peak - 1) * 100).toFixed(2),
   perFundDD, unblockE: +(dd30.peak * 0.9).toFixed(2),
-  refs, sect, blocked, uncertain, corr, navFullPages,
+  refs, sect, blocked, uncertain, corr, navFullPages, valuation: evaOut,
   trend: (R.trend.d?.data?.trends || []).length ? (() => { const t = R.trend.d.data.trends.map(s => s.split(',')); return { n: t.length, from: t[0][0], to: t[t.length - 1][0], tail: t.slice(-3).map(x => `${x[0].slice(11)} ${x[2]}`) }; })() : { error: '分时未获取到' },
   board: NO_BOARD ? 'skipped' : {
     indIn: (R.i1.d?.data?.diff || []).slice(0, 8).map(d => `${d.f14}:${(d.f62 / 1e8).toFixed(1)}亿(${d.f3}%)`),
@@ -428,6 +451,11 @@ if (!boardOK) L.push('  ⚠️ 板块 f62 未获取到 → 按 §4：Q4 资金�
 if (!navOK) L.push('  ⚠️ 有基金真实净值未取到 → 按 §4：现值改用上一交易日真实净值并标注「基准净值滞后」，**本轮动作只允许赎回，不允许申购**');
 L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜两市成交额 ${out.twoVolYi} 亿（**口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警**）`);
 L.push(`[回撤] **今日读数（判级用）30交易日 ${out.dd30band.lo}%**（估算带 ${out.dd30band.lo}~${out.dd30band.hi}，窗口高点 ${out.dd30trading.peak}@${out.dd30trading.peakDate}；⚠️ 窗口内最差 ${out.dd30trading.worst}%@${out.dd30trading.trough}＝历史谷值，**不是今日回撤，禁止抄作现值**）｜对照口径 30自然日≈22交易日 今日 ${out.dd22cur}%（窗口最差 ${out.dd22natural.worst}%@${out.dd22natural.trough}）｜>10% 只减不加（按今日读数判定，与 [撤销线] 同口径）：${out.dd30band.lo < -10 ? '是' : '否'}${out.dd30trading.worst < -10 ? '｜注：窗口内曾破 10%' : ''}`);
+if (evaOut.ok) L.push(`[估值] 沪深300 PB分位 ${(evaOut.pb * 100).toFixed(1)}%（PB ${evaOut.pbVal}）｜PE分位 ${(evaOut.pe * 100).toFixed(1)}%（PE ${evaOut.peVal}）｜数据 ${evaOut.date}（T-1，蛋卷）｜§1.4 定投档：PB→${evaOut.pbTier}／PE→${evaOut.peTier}${evaOut.note ? '｜' + evaOut.note : ''} → **本周 ${evaOut.amount} 元**（标的 广发沪深300ETF联接C（002987）；仅周一/顺延交易日执行）`);
+else L.push(`[估值] 未获取到（${evaOut.err}）→ §1.4 定投当日不投，报告须写明「估值数据未取到」`);
+const _wd = today ? new Date(today + 'T12:00:00+08:00').getDay() : null;
+const _isMon = _wd === 1;
+L.push(`[定投日] 今日 ${today || '未知'} 是周${_wd === null ? '?' : '日一二三四五六'[_wd]} → ${_isMon ? '**是定投日（14:45 卡须出定投动作）**' : '不是定投日（本节金额仅提示，不产生动作；遇节假日顺延由规则 §1.4 判断）'}`);
 L.push(`[额度] X(0.50)=${out.redeem50}｜X(0.45)=${out.redeem45}｜50%余量 ${out.b50}｜65%余量 ${out.b65}｜科技换仓 ${out.techSwap}｜科技新增 ${out.techNew}｜子弹上限 ${out.BULLET_CAP}`);
 L.push(`[撤销线] 回撤收敛回 −10% 需 E ≥ ${out.unblockE}（现 ${out.E}，差 ${+(out.unblockE - out.E).toFixed(0)} 元）`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${NAV_FULL ? '' : '；未加 --navfull 只取到 20 点 → 盘中版此读数样本不足、只作方向参考，定案值以 20:00 版 --navfull 为准'}）｜组合日波动 ${out.corr.portVol}%（σ 按近 ${CORR_WIN} 日算）vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}（不是 5 只）**｜按 corr≥0.80 连通归并＝${out.corr.corrGroups.length} 个敞口${out.corr.corrGroups.length <= 2 ? '（"有效独立敞口"此前按共用参照标的估为 2 个，实测更集中）' : ''}`);
