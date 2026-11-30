@@ -1,0 +1,96 @@
+#!/usr/bin/env node
+// _检查报告.mjs —— 交付前机器自检（v5.5，2026-11-30 新增）
+// 背景：`自动化指令.md` §3 的 26 条自检长期是「声明式」的（11-26 报告列了 11 个裸代码却勾选“无裸代码”），
+// 审计要求把它变成「检查式」。本脚本只做可机械判定的事，不替代人工判断。
+// 用法：node _检查报告.mjs <报告路径>          （缺省＝根目录下当天 YYYY-MM-DD.md）
+// 退出码：0 无 FAIL｜1 有 FAIL｜2 参数/文件错误
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DIR = path.dirname(fileURLToPath(import.meta.url)) + path.sep;
+const arg = process.argv[2];
+const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const file = arg ? path.resolve(arg) : DIR + today + '.md';
+
+if (!fs.existsSync(file)) {
+  console.error(`FATAL 找不到报告文件：${file}`);
+  process.exit(2);
+}
+const raw = fs.readFileSync(file, 'utf8');
+const lines = raw.split(/\r?\n/);
+const flat = raw.replace(/,/g, '');          // 去千分位，便于数字比对
+
+const res = [];
+const ok = (name, detail = '') => res.push({ lv: 'PASS', name, detail });
+const bad = (name, detail = '') => res.push({ lv: 'FAIL', name, detail });
+const warn = (name, detail = '') => res.push({ lv: 'WARN', name, detail });
+
+// ---------- 1. 首尾免责声明 ----------
+const DISCLAIMER = '※ 本文为个人持仓复盘与逻辑梳理，不构成投资建议；基金/股票有风险，决策自行判断。';
+const head = lines.slice(0, 6).join('\n');
+const tail = lines.slice(-6).join('\n');
+if (head.includes(DISCLAIMER) && tail.includes(DISCLAIMER)) ok('免责声明（首行＋末行）');
+else bad('免责声明（首行＋末行）', `首行${head.includes(DISCLAIMER) ? '有' : '缺'}、末行${tail.includes(DISCLAIMER) ? '有' : '缺'}`);
+
+// ---------- 2. 降级表必须含「当日净值到齐时刻」（20:45 复盘版为硬要求；盘中版只警告） ----------
+const isIntraday = path.basename(file).startsWith('盘中-');
+if (/净值[^\n]{0,8}到齐|到齐时刻/.test(raw)) ok('降级表「当日净值到齐时刻」');
+else if (isIntraday) warn('降级表「当日净值到齐时刻」', '盘中卡不作硬要求（净值多为推算）');
+else bad('降级表「当日净值到齐时刻」', '未找到该行——这是排期评估的唯一数据来源');
+
+// ---------- 3. 裸 6 位代码（表格「代码」单列 与 名称（代码） 两种合法写法除外） ----------
+const bare = [];
+lines.forEach((ln, i) => {
+  let s = ln.replace(/https?:\/\/\S+/g, 'URL');            // 链接里可能含 6 位片段（如 202611），不算裸代码
+  s = s.replace(/[（(]\s*\d{6}\s*[）)]/g, '（CODE）');   // 名称（代码）
+  s = s.replace(/\|\s*\d{6}\s*(?=\|)/g, '|CODE|');      // 表格单列代码
+  s = s.replace(/`\d{6}`/g, '`CODE`');                  // 反引号包裹（仅规则文件允许，报告仍会被下列正则捕获）
+  const m = s.match(/(?<!\d)\d{6}(?!\d)/g);
+  if (m) bare.push(`L${i + 1}: ${m.join(',')}`);
+});
+if (bare.length === 0) ok('无裸 6 位代码');
+else bad('无裸 6 位代码', `${bare.length} 处｜${bare.slice(0, 8).join('；')}`);
+
+// ---------- 4. 旧数字黑名单（任一出现即说明复述滞后） ----------
+const STALE = ['83,395.46', '170,000', '11,972.64', '15,962.97', '137,322.34', '26.03%'];
+const hitStale = STALE.filter(x => raw.includes(x) || flat.includes(x.replace(/,/g, '')));
+if (hitStale.length === 0) ok('无旧数字黑名单');
+else bad('无旧数字黑名单', `命中：${hitStale.join('、')}（这些是历史快照值，出现即复述滞后）`);
+
+// ---------- 5. 模糊措辞 ----------
+const VAGUE = ['适当减仓', '逢高减', '逢高加', '待定', '酌情', '看情况', '适量'];
+const hitVague = VAGUE.filter(x => raw.includes(x));
+if (hitVague.length === 0) ok('无模糊措辞');
+else bad('无模糊措辞', `命中：${hitVague.join('、')}`);
+
+// ---------- 6. 操作面板 6 行 ----------
+const PANEL = ['【级别】', '【今日动作】', '【买什么】', '【卖什么】', '【成交方式】', '【明日核对】'];
+const missPanel = PANEL.filter(x => !raw.includes(x));
+if (missPanel.length === 0) ok('操作面板 6 行齐全');
+else warn('操作面板 6 行齐全', `缺：${missPanel.join('')}（盘中卡可缺，复盘版必填）`);
+
+// ---------- 7. 与引擎 .tmp_calc.json 的 E/TOT 一致性 ----------
+const calcPath = DIR + '.tmp_calc.json';
+if (fs.existsSync(calcPath)) {
+  try {
+    const c = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
+    const need = [['E', c.E], ['TOT', c.TOT], ['Tech', c.Tech]];
+    const miss = need.filter(([, v]) => v != null && !flat.includes(String(Math.round(v))) && !raw.includes(String(v)));
+    if (miss.length === 0) ok('E/TOT/Tech 与引擎一致', `E ${c.E}｜TOT ${c.TOT}｜Tech ${c.Tech}`);
+    else bad('E/TOT/Tech 与引擎一致', `报告未出现：${miss.map(([k, v]) => k + '=' + v).join('、')}（引擎 .tmp_calc.json，可能用了旧数或手算）`);
+  } catch (e) { warn('E/TOT/Tech 与引擎一致', '.tmp_calc.json 解析失败：' + e.message); }
+} else warn('E/TOT/Tech 与引擎一致', '无 .tmp_calc.json（已删除或未跑引擎）→ 跳过');
+
+// ---------- 8. 操作卡赎回行的金额单元格不得为负 ----------
+const negRows = lines.filter(l => /^\s*\|/.test(l) && /赎回|卖出/.test(l) && /\|\s*[−—-]\s*[\d,]{3,}\s*\|/.test(l));
+if (negRows.length) bad('减仓金额非负', `操作卡赎回行的金额单元格为负：${negRows[0].slice(0, 70)}…（负数不得作为动作，应写「占比已达标、无须减仓」）`);
+else ok('减仓金额非负');
+
+// ---------- 输出 ----------
+const fails = res.filter(r => r.lv === 'FAIL');
+console.log(`\n检查对象：${file}\n` + '─'.repeat(64));
+for (const r of res) console.log(`${r.lv === 'PASS' ? '✓' : r.lv === 'WARN' ? '△' : '✗'} [${r.lv}] ${r.name}${r.detail ? '  — ' + r.detail : ''}`);
+console.log('─'.repeat(64));
+console.log(`${res.filter(r => r.lv === 'PASS').length} PASS｜${res.filter(r => r.lv === 'WARN').length} WARN｜${fails.length} FAIL`);
+process.exit(fails.length ? 1 : 0);
