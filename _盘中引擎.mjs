@@ -313,7 +313,7 @@ for (const h of holdings) {
     beta: +coef.beta.toFixed(3), sigma: +coef.sigma.toFixed(3), corr: +coef.corr.toFixed(3), usedFb: r.usedFb, drift: r.drift, coefWarn: r.drift !== null && r.drift > 0.15,
     // v5.5.1：α 与 t 值单列（§1.4f α 闸门；α 单位＝日涨跌 %，年化≈α×242）
     alpha: r.alpha !== undefined ? +r.alpha.toFixed(4) : null, tAlpha: r.tAlpha ?? null,
-    est: +est.toFixed(4), lo: +lo.toFixed(4), hi: +hi.toFixed(4), val: +val.toFixed(2), cap40: +(val * .4).toFixed(0),
+    est: +est.toFixed(4), lo: +lo.toFixed(4), hi: +hi.toFixed(4), val: +val.toFixed(2), cap40: +(val * (CFG.strategy?.singleFundCapOfVal ?? 0.4)).toFixed(0),
     isReal,
     sgzt: f.latest.SGZT, shzt: f.latest.SHZT, navPts: f.n, pageFails: f.pageFails,
     // 份额换算：报告里除金额外还要给「约多少份」（销售平台常按份受理）

@@ -12,6 +12,7 @@
     "recheckAnchor": "2026-11-30",
     "deadbandPp": 5,
     "maxSingleTradeOfGap": 0.5,
+    "singleFundCapOfVal": 0.4,
     "structureBandPp": 10,
     "equityHardCapPct": 50,
     "cashFloorPct": 50
