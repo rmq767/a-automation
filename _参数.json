@@ -14,6 +14,7 @@
     "maxSingleTradeOfGap": 0.5,
     "singleFundCapOfVal": 0.4,
     "structureBandPp": 10,
+    "structureMaxPerCheck": 5000,
     "equityHardCapPct": 50,
     "cashFloorPct": 50
   },

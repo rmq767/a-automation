@@ -129,7 +129,7 @@ if (fs.existsSync(calcPath)) {
     if (st2 && st2.isRecheckDay === false) {
       const panel = lines.find(l => l.includes('【今日动作】')) || '';
       const saysNoAct = /无动作|不动作/.test(panel);
-      const hasAction = !saysNoAct && /买入|卖出|申购|赎回/.test(panel);
+      const hasAction = !saysNoAct && /买入|卖出|申购|赎回|换仓/.test(panel);
       if (hasAction) bad('非复核日不得给动作', `引擎 isRecheckDay=false（第 ${st2.tradingDaysSinceCheck} 个交易日，还需 ${st2.nextCheckInDays} 日到复核日），但面板写了动作：${panel.slice(0, 60)}…`);
       else ok('非复核日只记录', `第 ${st2.tradingDaysSinceCheck} 个交易日，还需 ${st2.nextCheckInDays} 个交易日到复核日`);
     } else if (st2 && st2.isRecheckDay === true) ok('复核日', `锚 ${st2.recheckAnchor}，已过 ${st2.tradingDaysSinceCheck} 个交易日`);

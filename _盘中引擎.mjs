@@ -597,6 +597,28 @@ const out = {
   const techTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * techShare).toFixed(0);
   const wideDevPp = +(wideCur / E * 100 - wideShare * 100).toFixed(1);
 
+  // 结构等额换仓（v6.1，2026-11-30 专家裁决）：60/40 是设计约束，长期不对冲等于没有结构。
+  // 只在复核日、偏离 > structureBandPp 时做一笔**等额**换仓（不改总仓、不改 E*、C 类份额成熟 → F=0），
+  // 单笔 ≤ min(偏离金额一半, structureMaxPerCheck)，买入腿须「开放申购」且未撞 5 日申购间隔。
+  const sBand = ST.structureBandPp ?? 10;
+  const sMax = ST.structureMaxPerCheck ?? 5000;
+  const devYuan = +(wideCur - wideShare * E).toFixed(0);   // >0 宽基超配
+  const sPlan = (() => {
+    if (isRecheckDay !== true) return { act: false, reason: '非复核日' };
+    if (Math.abs(wideDevPp) <= sBand) return { act: false, reason: `偏离 ${wideDevPp}pp ≤ ${sBand}pp` };
+    const amt = Math.min(Math.floor(Math.abs(devYuan) * 0.5 / 100) * 100, sMax);
+    const sellWide = devYuan > 0;
+    const sellCode = sellWide ? '007045' : '025209';
+    const buyCode = sellWide ? '011609' : '002987';
+    const buyOk = !!(V[buyCode] && /开放申购/.test(String(V[buyCode].sgzt || '')));
+    const gapBlocked = blocked.some(x => String(x).startsWith(buyCode));
+    const act = amt >= 100 && buyOk && !gapBlocked;
+    return {
+      act, amt, sellCode, sellName: V[sellCode]?.name ?? null, buyCode, buyName: V[buyCode]?.name ?? null, buyOk, gapBlocked,
+      reason: !buyOk ? `${buyCode} 非「开放申购」` : (gapBlocked ? `${buyCode} 申购 5 日间隔未满` : `宽基${sellWide ? '超配' : '低配'} ${wideDevPp}pp → 卖 ${sellCode}、买 ${buyCode}`)
+    };
+  })();
+
   const head = pb === null
     ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
     : `PB 分位 ${pb}%${pbE !== null ? `（扩张窗口口径 ${pbE}%）` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? ` ⚠️ 两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
@@ -610,6 +632,8 @@ const out = {
     trendRef: trendCode, trendMa: maN, trendOn, trendPrice: px, trendMaVal: maVal, trendOffFactor: damp,
     eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single,
     wideTargetYuan: wideTarget, techTargetYuan: techTarget, wideCurYuan: +wideCur.toFixed(0), techCurYuan: +techCur.toFixed(0), wideDevPp,
+    structureAct: sPlan.act, structureAmt: sPlan.amt ?? 0, structureSellCode: sPlan.sellCode ?? null, structureSellName: sPlan.sellName ?? null,
+    structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
     recheckAnchor: anchor, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
     note: head + tail
   };
@@ -628,8 +652,8 @@ if (evaOut.ok) L.push(`[估值] 沪深300 PB 分位 ${(evaOut.pb * 100).toFixed(
 else L.push(`[估值] 未获取到（${evaOut.err}）→ 本日不产生动作，报告须写明「估值缺失」并把补取列第一动作`);
 L.push(`[策略目标] ${out.strategyTarget.note}`);
 if (out.strategyTarget.eqTargetPct !== null) {
-  const st = out.strategyTarget, band = (CFG.strategy && CFG.strategy.structureBandPp) ?? 10;
-  L.push(`[结构] 目标 宽基 ${(st.wideTargetYuan / 1e4).toFixed(1)} 万／科技 ${(st.techTargetYuan / 1e4).toFixed(1)} 万；现 宽基 ${(st.wideCurYuan / 1e4).toFixed(1)} 万／科技 ${(st.techCurYuan / 1e4).toFixed(1)} 万｜宽基占权益 ${(60 + st.wideDevPp).toFixed(1)}% vs 目标 60%＝偏离 ${st.wideDevPp > 0 ? '+' : ''}${st.wideDevPp}pp（${Math.abs(st.wideDevPp) > band ? '**超 ' + band + 'pp → 报告须披露并列入观察清单，但不单独对冲**' : '在 ±' + band + 'pp 内' }）`);
+  const st = out.strategyTarget;
+  L.push(`[结构] 目标 宽基 ${(st.wideTargetYuan / 1e4).toFixed(1)} 万／科技 ${(st.techTargetYuan / 1e4).toFixed(1)} 万；现 宽基 ${(st.wideCurYuan / 1e4).toFixed(1)} 万／科技 ${(st.techCurYuan / 1e4).toFixed(1)} 万｜宽基占权益 ${(60 + st.wideDevPp).toFixed(1)}% vs 目标 60%＝偏离 ${st.wideDevPp > 0 ? '+' : ''}${st.wideDevPp}pp｜${st.structureAct ? `**换仓：卖 ${st.structureSellName}（${st.structureSellCode}）→ 买 ${st.structureBuyName}（${st.structureBuyCode}）${st.structureAmt} 元（等额、总仓不变、F=0、不占缺口动作）**` : `不动作（${st.structureReason}）`}`);
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日')}`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 只作方向参考，以 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}% vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}**｜corr≥0.80 归并＝${out.corr.corrGroups.length} 个敞口`);
