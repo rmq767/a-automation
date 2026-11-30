@@ -19,6 +19,7 @@ const NO_BOARD = process.argv.slice(2).includes('--no-board');
 const NAV_FULL = process.argv.slice(2).includes('--navfull');
 const NAV_PAGES = NAV_FULL ? 14 : 3;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const INTRADAY_MODE = () => process.env.INTRADAY === '1';
 const T0 = Date.now();
 const hhmmss = (d = new Date()) => d.toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
 
@@ -498,6 +499,38 @@ const _EQ_TARGET = (regime.tier && regime.tier.eqTarget) || (CFG.dca.gap.pauseAb
 const _GAP_TARGET = Math.min(_EQ_TARGET, 0.35);
 const _LAD_CAP = Math.min(0.5, _EQ_TARGET + 0.05);
 const twoVol = snap['000001'] && snap['399106'] ? (snap['000001'].f6 + snap['399106'].f6) : null;
+// ---------- v5.6 成交额相对门（2026-11-30 三年回测落地）----------
+// 背景：绝对门槛 1.98 万亿在不同年份含义相反——2023-12~2024-11 中位数仅 0.81 万亿（≥1.98 只有 16/241 天＝6.6%），
+// 2025-12~2026-11 中位数 2.29（165/242＝68%）。三年回测里「≥max(1.2, 近60日均额)」的 Q3 表现最好（179 天、20 日远期 +6.59%、胜率 68%），
+// 且各年通过率稳定在 20~30%。历史序列落 `历史数据/两市成交额.json`（本引擎在收盘模式自动追加当日值）。
+const TVF = DIR + '历史数据/两市成交额.json';
+let tvHist = { data: {} };
+try { const j = JSON.parse(fs.readFileSync(TVF, 'utf8')); if (j && j.data) tvHist = j; } catch (e) { /* 首次运行或未落盘 */ }
+if (!INTRADAY_MODE() && today && twoVol) {
+  tvHist.data = tvHist.data || {};
+  tvHist.data[today] = { sh: +(snap['000001']?.f6 / 1e12).toFixed(4), sz: +(snap['399106']?.f6 / 1e12).toFixed(4), tot: +(twoVol / 1e12).toFixed(4) };
+  try { fs.writeFileSync(TVF, JSON.stringify(tvHist)); } catch (e) { /* 目录不存在则跳过，不影响主流程 */ }
+}
+const tvMean60 = (() => {
+  const ks = Object.keys(tvHist.data || {}).filter(d => today ? d < today : true).sort();
+  const last = ks.slice(-60).map(d => tvHist.data[d]?.tot).filter(v => typeof v === 'number' && v > 0);
+  return last.length >= 30 ? +(last.reduce((a, b) => a + b, 0) / last.length).toFixed(3) : null;
+})();
+const TV_REL = TH.turnover || {};
+const _tvFloor = TV_REL.relFloor ?? 1.2;
+const tvGateQ3 = (() => {   // 单位统一为万亿；盘中用 14:45 累计额 ÷0.93 折算全日再比（与 §D 口径一致）
+  if (twoVol === null) return null;
+  const eq = INTRADAY_MODE() ? (twoVol / 1e12) / (TV_REL.intradayFactor || 0.93) : twoVol / 1e12;
+  const thr = tvMean60 === null ? (TV_REL.fullQ3 ?? 1.98) : Math.max(_tvFloor, tvMean60);
+  return { usedYi: +eq.toFixed(3), thrYi: +thr.toFixed(3), pass: eq >= thr, basis: tvMean60 === null ? '绝对门槛（无历史序列）' : `≥max(${_tvFloor}, 60日均额 ${tvMean60})` };
+})();
+const tvGateQ5 = (() => {
+  if (twoVol === null) return null;
+  const eq = INTRADAY_MODE() ? (twoVol / 1e12) / (TV_REL.intradayFactor || 0.93) : twoVol / 1e12;
+  const thr = tvMean60 === null ? (TV_REL.fullQ5 ?? 1.6) : +(tvMean60 * (TV_REL.q5RelFactor ?? 0.85)).toFixed(3);
+  return { usedYi: +eq.toFixed(3), thrYi: +thr.toFixed(3), pass: eq < thr, basis: tvMean60 === null ? '绝对门槛（无历史序列）' : `<${(TV_REL.q5RelFactor ?? 0.85)}×60日均额 ${tvMean60}` };
+})();
+
 
 // ---------- 8b. 相关矩阵（知识库 02 §7 的建议，2026-11-04 审计落地；纯本地计算，零新增请求）----------
 // 背景：报告①章的「有效独立敞口」此前只按"共用同一参照标的"归并，从未实测 corr。
@@ -630,6 +663,7 @@ const out = {
   clock: { start: hhmmss(new Date(T0)), landed: hhmmss(), fetchSec: +((Date.now() - T0) / 1000).toFixed(1), todayKlineDate: today, snapshotTs: snap['510300']?.f124 ? new Date(snap['510300'].f124 * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : null },
   source: src, boardOK, navOK,
   twoVolYi: twoVol ? +(twoVol / 1e8).toFixed(1) : null,
+  tvMean60, tvGateQ3, tvGateQ5,
   idx: { sh: snap['000001'], szc: snap['399106'], hs300: snap['000300'], kc50: snap['000688'] },
   V, E: +E.toFixed(2), Elo: +Elo.toFixed(2), Ehi: +Ehi.toFixed(2), Tech: +Tech.toFixed(2), TOT: +TOT.toFixed(2), CASH, BULLET_CAP,
   eqPct: +(E / TOT * 100).toFixed(2), techPct: +(Tech / E * 100).toFixed(2),
@@ -702,7 +736,8 @@ if (src.quote.indexOf('腾讯') > -1) L.push('  ⚠️ 行情走腾讯备用源�
 if (!boardOK) L.push('  ⚠️ 板块 f62 未获取到 → 按 §4：Q4 资金门判定为「无法验证」，S1 只能走价格-量能分支并记 S1±；「东财资金流中断」须写进 20:00 版补取清单');
 if (!navOK) L.push('  ⚠️ 有基金真实净值未取到 → 按 §4：现值改用上一交易日真实净值并标注「基准净值滞后」，**本轮动作只允许赎回，不允许申购**');
 if (CFG.regime) { const _st = regime.state === 'up' ? '上行' : (regime.state === 'down' ? '下行' : '中性'); L.push(`[状态] **${_st}态**（510300 ${regime.c} vs MA120 ${regime.m120}、MA60 ${regime.m60}；连上 ${regime.above} 日／连下 ${regime.below} 日，需连续 ${regime.conf} 日确认）→ 权益目标 ${(regime.tier.eqTarget * 100)}%｜科技 ≤权益 ${(regime.tier.techOfEquity * 100)}% 且 ≤总资产 ${(regime.tier.techOfTot * 100)}%｜阶梯 ${regime.tier.ladder ? '启用' : '停用'}｜B1/B2 新增 ${regime.tier.b1b2 ? '启用' : '停用'}`); }
-L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜两市成交额 ${out.twoVolYi === null ? '未取到' : (out.twoVolYi / 1e4).toFixed(2) + ' 万亿＝' + out.twoVolYi + ' 亿（口径＝上证综指+深证综指、不含北交所；门槛 ' + TH.turnover.fullQ3 + ' 万亿，等效含北交所 2.0）'}｜⚠️ E 口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警`);
+L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜两市成交额 ${out.twoVolYi === null ? '未取到' : (out.twoVolYi / 1e4).toFixed(2) + ' 万亿＝' + out.twoVolYi + ' 亿（口径＝上证综指+深证综指、不含北交所；量能门见下一行 [成交额门]）'}｜⚠️ E 口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警`);
+L.push(`[成交额门] 近 60 日均额 ${out.tvMean60 === null ? '未取到（历史序列缺失）' : out.tvMean60 + ' 万亿'}｜Q3/B2 门：${out.tvGateQ3 ? `${out.tvGateQ3.usedYi} 万亿 vs 门槛 ${out.tvGateQ3.thrYi}（${out.tvGateQ3.basis}）→ **${out.tvGateQ3.pass ? '过门' : '未过'}**` : '成交额未取到'}｜Q5 门：${out.tvGateQ5 ? `${out.tvGateQ5.usedYi} vs ${out.tvGateQ5.thrYi}（${out.tvGateQ5.basis}）→ ${out.tvGateQ5.pass ? '**缩量成立**' : '不成立'}` : '未取到'}｜⚠️ 盘中已按 ÷${TH.turnover.intradayFactor ?? 0.93} 折算全日`);
 L.push(`[回撤] **Q2 状态：${out.q2.state === 'restrict' ? '只减不加' : '正常'}**｜战略口径＝252 日高水位回撤 ${out.q2.dd252 === null ? '**样本不足（' + out.q2.n252 + '/252 点，盘中不算此读数）**' : '**' + out.q2.dd252 + '%**'}（**合成序列：按当前份额回溯，峰值 ${out.q2.peak252}@${out.q2.peakDate} 为虚拟值、非账户历史实值**；进 ≤${out.q2.enterPct}%／出 ≥${out.q2.exitPct}%／连续 ${out.q2.confirmDays} 日收盘确认，当前进入计数 ${out.q2.enterStreak}、退出计数 ${out.q2.exitStreak}；锁仓线＝权益 ≥${(out.q2.lockOnlyIfEquityAbove * 100).toFixed(0)}% 才锁新增申购，低于则只提示）${out.q2.confirmedToday ? '' : '⚠️ 盘中不写状态（以 20:45 --navfull 确认为准）'}｜战术口径（只展示、不入闸门）30 交易日 ${out.dd30band.lo}%（估算带 ${out.dd30band.lo}~${out.dd30band.hi}，窗口峰 ${out.dd30trading.peak}@${out.dd30trading.peakDate}；窗口内最差 ${out.dd30trading.worst}%@${out.dd30trading.trough}＝历史谷值，禁止抄作现值）｜22 交易日对照 ${out.dd22cur}%`);
 if (evaOut.ok) L.push(`[估值] 沪深300 PB分位 ${(evaOut.pb * 100).toFixed(1)}%（PB ${evaOut.pbVal}）｜PE分位 ${(evaOut.pe * 100).toFixed(1)}%（PE ${evaOut.peVal}）｜数据 ${evaOut.date}（T-1，蛋卷）｜§1.4 定投档：PB→${evaOut.pbTier}／PE→${evaOut.peTier}${evaOut.note ? '｜' + evaOut.note : ''} → **本周 ${evaOut.amount} 元**（标的 广发沪深300ETF联接C（002987）；仅周一/顺延交易日执行）`);
 else L.push(`[估值] 未获取到（${evaOut.err}）→ §1.4 定投当日不投，报告须写明「估值数据未取到」`);
