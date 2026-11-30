@@ -95,15 +95,28 @@ async function txQuotes(codes) {
   return Object.keys(out).length ? out : null;
 }
 // 腾讯前复权日K：[date, open, close, high, low, volume(手)]
+// v5.6（2026-11-30）：web.ifzq.gtimg.cn 对高频请求返回 501（HTML 拦截页，引擎因此退出码 3），
+// 改用同源代理 proxy.finance.qq.com（路径 /ifzqgtimg/...）并加 3 次重试；解析改 utf8。
 async function txKline(code) {
-  const r = await get(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},day,,,280,qfq`, { Referer: 'https://gu.qq.com/' }, true);
-  if (r.status !== 200) return null;
-  try {
-    const j = JSON.parse(r.body);
-    const arr = j.data[code].qfqday || j.data[code].day;
-    if (!arr || !arr.length) return null;
-    return arr.map(x => ({ d: x[0], c: +x[2], vol: +x[5] * 100, amt: +x[2] * +x[5] * 100 }));
-  } catch (e) { return null; }
+  const hosts = [
+    `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=${code},day,,,280,qfq`,
+    `https://ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},day,,,280,qfq`,
+    `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${code},day,,,280,qfq`,
+  ];
+  for (let hi = 0; hi < hosts.length; hi++) {
+    for (let t = 0; t < 3; t++) {
+      const r = await get(hosts[hi], { Referer: 'https://gu.qq.com/' }, false);
+      if (r.status === 200 && r.body && r.body.trim().startsWith('{')) {
+        try {
+          const j = JSON.parse(r.body);
+          const arr = j.data[code].qfqday || j.data[code].day;
+          if (arr && arr.length) return arr.map(x => ({ d: x[0], c: +x[2], vol: +x[5] * 100, amt: +x[2] * +x[5] * 100 }));
+        } catch (e) { /* 落到下一主机 */ }
+      }
+      await sleep(500 * (t + 1));
+    }
+  }
+  return null;
 }
 
 // ---------- 4. 并行取数（主源东财，全部同时发起；净值独立）----------
@@ -272,7 +285,10 @@ for (const h of holdings) {
     let sxy = 0, sxx = 0, syy = 0;
     for (const [x, y] of pairs) { sxy += (x - mx) * (y - my); sxx += (x - mx) ** 2; syy += (y - my) ** 2; }
     const beta = sxy / sxx, alpha = my - beta * mx, res = pairs.map(([x, y]) => y - (alpha + beta * x));
-    o = { beta, alpha, sigma: Math.sqrt(res.reduce((a, r) => a + r * r, 0) / (n - 2)), corr: sxy / Math.sqrt(sxx * syy), n };
+    const sigma = Math.sqrt(res.reduce((a, r) => a + r * r, 0) / (n - 2));
+    // v5.5.1：α 的 t 值（§1.4f α 闸门必需）。SE(α)=σ·√(1/n + x̄²/Sxx)，α 单位＝日涨跌 %
+    const seA = sigma * Math.sqrt(1 / n + (mx * mx) / sxx);
+    o = { beta, alpha, sigma, corr: sxy / Math.sqrt(sxx * syy), n, tAlpha: seA > 0 ? +(alpha / seA).toFixed(2) : null };
   }
   reg[h.code] = { ...(o || FB[h.code]), n: pairs.length, usedFb: !o, drift: o ? +Math.abs(o.beta - FB[h.code].beta).toFixed(3) : null };
 }
@@ -294,6 +310,8 @@ for (const h of holdings) {
   V[h.code] = {
     name: h.name, shares: h.shares, fsrq: f.latest.FSRQ, base, ref: refOf[h.code], refName: s ? s.f14 : null, refChg: chg,
     beta: +coef.beta.toFixed(3), sigma: +coef.sigma.toFixed(3), corr: +coef.corr.toFixed(3), usedFb: r.usedFb, drift: r.drift, coefWarn: r.drift !== null && r.drift > 0.15,
+    // v5.5.1：α 与 t 值单列（§1.4f α 闸门；α 单位＝日涨跌 %，年化≈α×242）
+    alpha: r.alpha !== undefined ? +r.alpha.toFixed(4) : null, tAlpha: r.tAlpha ?? null,
     est: +est.toFixed(4), lo: +lo.toFixed(4), hi: +hi.toFixed(4), val: +val.toFixed(2), cap40: +(val * .4).toFixed(0),
     isReal,
     sgzt: f.latest.SGZT, shzt: f.latest.SHZT, navPts: f.n, pageFails: f.pageFails,
@@ -331,7 +349,19 @@ const Q2F = DIR + '风控状态.json';
 let q2s = { state: 'normal', history: [] };
 try { const j = JSON.parse(fs.readFileSync(Q2F, 'utf8')); if (j && j.q2) q2s = j.q2; } catch (e) { /* 首次运行或文件损坏 → 空状态，等 3 个确认读数 */ }
 if (!Array.isArray(q2s.history)) q2s.history = [];
-if (NAV_FULL && d252.dd !== null) {
+// v5.5.1：状态文件为空（首次运行／丢失）时，用真实净值回溯播种最近 3 个收盘的 252 日回撤，
+// 避免「深回撤期从 normal 重新起算 3 天」的静默开口子；播种值仍是收盘口径，不是拍脑袋。
+if (NAV_FULL && d252.dd !== null && hasRealT && q2s.history.length === 0) {
+  const psReal = ps.filter(x => x.d !== 'T(est)');
+  const seed = psReal.slice(-Math.min(3, psReal.length));
+  for (const x of seed) {
+    const iEnd = psReal.indexOf(x) + 1;
+    const w = psReal.slice(Math.max(0, iEnd - q2cfg.window), iEnd);
+    let pk = -1; for (const y of w) if (y.v > pk) pk = y.v;
+    if (pk > 0) q2s.history.push({ d: x.d, dd252: +((x.v / pk - 1) * 100).toFixed(2), n: w.length, seeded: true });
+  }
+}
+if (NAV_FULL && d252.dd !== null && hasRealT) {
   q2s.history = q2s.history.filter(x => x.d !== today);
   q2s.history.push({ d: today, dd252: d252.dd, n: d252.n });
   q2s.history = q2s.history.slice(-12);
@@ -348,7 +378,7 @@ const q2 = {
   state: q2s.state || 'normal', dd252: d252.dd, peak252: d252.peak, peakDate: d252.peakDate, n252: d252.n,
   enterPct: q2cfg.enterPct, exitPct: q2cfg.exitPct, confirmDays: q2cfg.confirmDays,
   enterStreak: _streak(x => x.dd252 <= q2cfg.enterPct), exitStreak: _streak(x => x.dd252 >= q2cfg.exitPct),
-  confirmedToday: !!(NAV_FULL && d252.dd !== null), history: q2s.history.slice(-6),
+  confirmedToday: !!(NAV_FULL && d252.dd !== null && hasRealT), history: q2s.history.slice(-6),
   lockOnlyIfEquityAbove: q2cfg.lockOnlyIfEquityAbove
 };
 
@@ -463,6 +493,9 @@ let regime = { state: 'neutral', tier: (RG.neutral || {}), conf: RG.confirmDays 
 const _TECH_CAP = (regime.tier && regime.tier.techOfEquity) || TH.techCapOfEquity;
 // v5.4 修冲突：权益目标、阶梯硬顶也随档位走，避免“下行 30% 目标 vs 缺口补到 35%”自相矛盾
 const _EQ_TARGET = (regime.tier && regime.tier.eqTarget) || (CFG.dca.gap.pauseAboveEq ?? CFG.dca.gap.targetCap);
+// v5.6（2026-11-30 回测修订）：缺口/定投通道的终点封顶 35%——上行态 45% 只作权益硬顶与科技额度，
+// 不再作为宽基补仓终点（回测 2 年上行态 510300 20 日远期 +0.52%／−0.34%、60 日 −1.46%／+1.13%，与基线无差异）
+const _GAP_TARGET = Math.min(_EQ_TARGET, 0.35);
 const _LAD_CAP = Math.min(0.5, _EQ_TARGET + 0.05);
 const twoVol = snap['000001'] && snap['399106'] ? (snap['000001'].f6 + snap['399106'].f6) : null;
 
@@ -488,8 +521,10 @@ for (const h of holdings) {
 // 会造成整条序列错位一日 → 002987~007045 曾读出 −0.146（真实值 +0.977）。改为按 FSRQ 日期对齐后取共同日期。
 function corrOfAligned(ca, da, cb, db) {
   const mb = new Map(db.map((d, i) => [d, cb[i]]));
-  const xs = [], ys = [];
+  let xs = [], ys = [];
   for (let i = 0; i < da.length; i++) { const y = mb.get(da[i]); if (y !== undefined) { xs.push(ca[i]); ys.push(y); } }
+  // v5.5.1：口径与 sdOf 统一为近 CORR_WIN 个共同交易日（原用全部约 280 日，输出却写「60 日相关」）
+  if (xs.length > CORR_WIN) { xs = xs.slice(-CORR_WIN); ys = ys.slice(-CORR_WIN); }
   const n = xs.length;
   if (n < 20) return null;
   const ma = xs.reduce((t, v) => t + v, 0) / n, mbb = ys.reduce((t, v) => t + v, 0) / n;
@@ -524,7 +559,7 @@ const corrGroups = (() => {
   const g = {}; ks.forEach(k => { const r0 = find(k); (g[r0] = g[r0] || []).push(k); });
   return Object.values(g);
 })();
-const corr = { win: CORR_WIN, navPts: holdings.map(h => `${h.code}:${funds[h.code]?.n || 0}`).join('/'), nUsed: Math.min(...holdings.map(h => (fundRet[h.code] || []).length)), refs: corrRefs, funds: corrFunds, portVol, indepVol, nEq, corrGroups };
+const corr = { win: CORR_WIN, navPts: holdings.map(h => `${h.code}:${funds[h.code]?.n || 0}`).join('/'), nUsed: (() => { const s = new Set(fundDates[holdings[0].code] || []); for (const h of holdings.slice(1)) for (const d of [...s]) if (!(fundDates[h.code] || []).includes(d)) s.delete(d); return Math.min(s.size, CORR_WIN); })(), refs: corrRefs, funds: corrFunds, portVol, indepVol, nEq, corrGroups };
 const ndOf = (l) => (String(l.next).match(/\d{4}-\d{2}-\d{2}/) || [])[0] || null;
 // v1.4.4（2026-10-27，依用户「宁愿少赚也不要多亏」＋「根据你的判断来」授权）：
 // ≥5 交易日间隔只约束申购（防冲动摊平、配合月度 ≤2 笔）；赎回不再进屏蔽名单，
@@ -571,7 +606,7 @@ let gapOut = { enabled: false, reason: '未启动' };
   const ref300 = refs['510300'] || {};
   const guards = {
     eqAboveCap: E / TOT >= gapCfg.targetCap,
-    eqAbovePause: E / TOT >= _EQ_TARGET,   // v5.4：权益达当前档位目标（上行45／中性35／下行30）即停
+    eqAbovePause: E / TOT >= _GAP_TARGET,   // v5.6：权益达 min(当前档位目标, 35%) 即停（上行态 45% 不再驱动宽基补仓）
     cashBelowFloor: CASH < TH.cashFloorOfTot * TOT,
     singleFundAbove: (V[gapCfg.fund]?.val || 0) > (CFG.dca.singleFundOfEquity ?? TH.singleFundCapOfValue) * E,
     crash: ref300.chg !== null && ref300.chg < -5 && ref300.newLow === true,
@@ -579,12 +614,15 @@ let gapOut = { enabled: false, reason: '未启动' };
   };
   const hit = Object.keys(guards).filter(k => guards[k]);
   const beforeStart = !today || String(today) < gapCfg.from;
-  const eligible = !beforeStart && G40 > gapCfg.minGap && pbPct !== null && pbPct * 100 < gapCfg.pbMaxPct && hit.length === 0;
-  const amount = eligible ? Math.min(gapCfg.cap, Math.floor(G40 / gapCfg.batches / 100) * 100) : 0;
+  const roomTarget = Math.max(0, +(_GAP_TARGET * TOT - E).toFixed(0));   // v5.6：到 min(档位目标, 35%) 还剩多少（上行态不再按 45% 补）
+  const eligible = !beforeStart && G40 > gapCfg.minGap && pbPct !== null && pbPct * 100 < gapCfg.pbMaxPct && hit.length === 0 && roomTarget > 0;
+  // 金额三重取小：周封顶、G40÷批数、到档位目标的剩余空间（防下行态按 40% 缺口补、却冲过 30% 目标）
+  const amount = eligible ? Math.min(gapCfg.cap, Math.floor(G40 / gapCfg.batches / 100) * 100, roomTarget) : 0;
   gapOut = {
     enabled: eligible, g40: G40, pbPct, amount, beforeStart, guardsHit: hit, batches: gapCfg.batches, cap: gapCfg.cap, from: gapCfg.from,
-    reason: eligible ? `G40 ${G40} > ${gapCfg.minGap} 且 PB ${(pbPct * 100).toFixed(1)}% < ${gapCfg.pbMaxPct}%`
-      : (beforeStart ? `未到启用日 ${gapCfg.from}` : (hit.length ? '护栏命中：' + hit.join('、') : `不满足（G40=${G40}，PB=${pbPct !== null ? (pbPct * 100).toFixed(1) : '缺失'}%）`))
+    eqTargetPct: +(_GAP_TARGET * 100).toFixed(0), roomTarget,
+    reason: eligible ? `G40 ${G40} > ${gapCfg.minGap} 且 PB ${(pbPct * 100).toFixed(1)}% < ${gapCfg.pbMaxPct}%（到 ${(_GAP_TARGET * 100).toFixed(0)}% 终点还剩 ${roomTarget} 元）`
+      : (beforeStart ? `未到启用日 ${gapCfg.from}` : (hit.length ? '护栏命中：' + hit.join('、') : (roomTarget <= 0 ? `权益已达 ${(_GAP_TARGET * 100).toFixed(0)}% 终点（v5.6：min(档位目标,35%)）` : `不满足（G40=${G40}，PB=${pbPct !== null ? (pbPct * 100).toFixed(1) : '缺失'}%）`)))
   };
 }
 
@@ -616,21 +654,42 @@ const out = {
   }
 };
 // ---------- 8b. 左侧阶梯（§1.4g，2026-11-30 用户要求「底部多加」）----------
-// 只在指数跌破锚定收盘价的档位时补仓，涨上去则永不触发；每档只做一次（台账去重），总权益硬顶 40%
+// 只在指数跌破锚定收盘价的档位时补仓，涨上去则永不触发；每档只做一次（台账去重），总权益硬顶＝档位目标+5pp
+// v5.5.1 修洞：① 只用「收盘价」判（盘中取上一交易日收盘，不用实时价，§1.4g①）；② 上行态停用（§1.4g 作废条件）
 {
   const LD = CFG.ladder;
-  const px = refs['510300'] ? refs['510300'].price : null;
-  if (LD && LD.enabled) {
+  const kl300 = kl['1.510300'] || [];
+  const lastBar = kl300[kl300.length - 1], prevBar = kl300[kl300.length - 2];
+  const px = process.env.INTRADAY === '1'
+    ? (lastBar && lastBar.d === today ? (prevBar ? prevBar.c : null) : (lastBar ? lastBar.c : null))
+    : (refs['510300'] ? refs['510300'].price : (lastBar ? lastBar.c : null));
+  const pxBasis = process.env.INTRADAY === '1' ? '上一交易日收盘' : '当日收盘';
+  if (LD && LD.enabled && regime.state !== 'up') {
     const room = +(_LAD_CAP * TOT - E).toFixed(0);
     const broke = (LD.tiers || []).filter(t => px !== null && px <= t.at);
     const next = broke.length ? broke[broke.length - 1] : null;
     const eqOk = E / TOT < _LAD_CAP;
     out.ladder = {
-      enabled: !!(broke.length && eqOk && room > 0), px, anchor: LD.anchor, room,
+      enabled: !!(broke.length && eqOk && room > 0), px, pxBasis, anchor: LD.anchor, room,
       hardCapEq: _LAD_CAP, broke: broke.map(t => t.drop), tier: next ? next.drop : null,
       amt: (broke.length && eqOk) ? Math.min(next.amt, room) : 0
     };
-  } else out.ladder = { enabled: false, px };
+  } else out.ladder = { enabled: false, px, pxBasis, reason: (LD && LD.enabled && regime.state === 'up') ? '上行态阶梯停用（§1.4g）' : '未启用' };
+}
+// ---------- 8c. §1.4f 同指数替换（建仓优先闸门，2026-11-30 用户裁决「先建仓、后换仓」）----------
+{
+  const SW = CFG.swap || {};
+  const vFrom = V[SW.from]?.val ?? null, vTo = V[SW.to]?.val ?? null;
+  const eqGate = E / TOT >= _GAP_TARGET;                        // v5.6：建仓终点同缺口通道（min(档位目标,35%)），避免上行态 45% 把换仓永久挡住
+  const capConc = vTo !== null ? Math.max(0, (SW.targetSingleFundOfEquity ?? 0.4) * E - vTo) : null; // 换后 002987 ≤ 权益 40%
+  const cap40 = vFrom !== null ? 0.4 * vFrom : null;            // 单笔 ≤ 007045 现值 40%
+  const max = (capConc !== null && cap40 !== null) ? Math.max(0, Math.floor(Math.min(capConc, cap40) / 100) * 100) : 0;
+  out.swap = {
+    from: SW.from, to: SW.to, eqPct: +(E / TOT * 100).toFixed(2), eqTargetPct: +(_GAP_TARGET * 100).toFixed(0),
+    eqGate, capConc: capConc === null ? null : +capConc.toFixed(0), cap40: cap40 === null ? null : +cap40.toFixed(0),
+    max, paused: !eqGate || max <= 0,
+    reason: !eqGate ? `权益 ${(E / TOT * 100).toFixed(2)}% < 建仓终点 ${(_GAP_TARGET * 100).toFixed(0)}%（min(档位目标,35%)）→ 先由定投/缺口建仓` : (max <= 0 ? '002987 已达权益 40% 上限' : '可执行')
+  };
 }
 fs.writeFileSync(DIR + '.tmp_calc.json', JSON.stringify(out, null, 1));
 fs.writeFileSync(DIR + '.tmp_raw.json', JSON.stringify(R));
@@ -655,11 +714,12 @@ const _prevWd = _ti > 0 ? new Date(_klD[_ti - 1] + 'T12:00:00+08:00').getDay() :
 const _isDcaDay = _wd === 1 || _prevWd === 5;
 const _wdName = w => w === null || w === undefined ? '?' : '日一二三四五六'[w];
 L.push(`[定投日] 今日 ${today || '未知'} 周${_wdName(_wd)}（上一交易日周${_wdName(_prevWd)}）→ ${_isDcaDay ? '**是本周首个交易日＝定投日（14:45 卡须出定投动作）**' : '不是定投日（本周已有交易日，本节金额仅提示、不产生动作）'}｜本周定投已用 ${dcaUsedThisWeek} 笔（规则上限 1 笔）`);
-L.push(`[缺口分批] ${out.gap.enabled ? '**本周 ' + out.gap.amount + ' 元**（' + out.gap.reason + '；约 ' + out.gap.batches + ' 批、封顶 ' + out.gap.cap + ' 元/周）' : '未启动（' + out.gap.reason + '）'}｜G40（0.40×TOT−E）＝${out.gap.g40}｜PB 分位 ${out.gap.pbPct === null || out.gap.pbPct === undefined ? '—' : (out.gap.pbPct * 100).toFixed(1) + '%'}（门槛 <${CFG.dca.gap.pbMaxPct}%）`);
-if (CFG.ladder && CFG.ladder.enabled) L.push(`[左侧阶梯] 510300 现 ${out.ladder.px}（锚 ${out.ladder.anchor.date} 收 ${out.ladder.anchor.close}）｜档位 ${CFG.ladder.tiers.map(t => '−' + t.drop + '%:' + t.at).join('／')}｜已破 ${out.ladder.broke.length ? '−' + out.ladder.broke.join('%、−') + '%' : '无'}${out.ladder.enabled ? ' → **本次可补 ' + out.ladder.amt + ' 元**（−' + out.ladder.tier + '% 档；**台账若无「阶梯」行才执行，每档只做一次**）' : (out.ladder.broke.length ? ' → 不补（权益已到 ' + (out.ladder.hardCapEq * 100).toFixed(0) + '% 硬顶）' : ' → 不补（未破档：现价仍高于 −5% 档 ' + (CFG.ladder.tiers[0].at) + '）')}｜距 ${(out.ladder.hardCapEq * 100).toFixed(0)}% 硬顶还剩 ${out.ladder.room} 元`);
+L.push(`[缺口分批] ${out.gap.enabled ? '**本周 ' + out.gap.amount + ' 元**（' + out.gap.reason + '；约 ' + out.gap.batches + ' 批、封顶 ' + out.gap.cap + ' 元/周）' : '未启动（' + out.gap.reason + '）'}｜G40（0.40×TOT−E）＝${out.gap.g40}｜到档位目标（${out.gap.eqTargetPct}%）剩余 ${out.gap.roomTarget}｜PB 分位 ${out.gap.pbPct === null || out.gap.pbPct === undefined ? '—' : (out.gap.pbPct * 100).toFixed(1) + '%'}（门槛 <${CFG.dca.gap.pbMaxPct}%）`);
+if (CFG.ladder && CFG.ladder.enabled) { const ld = out.ladder, broke = ld.broke || []; L.push(`[左侧阶梯] 510300 现 ${ld.px}（${ld.pxBasis || ''}；锚 ${CFG.ladder.anchor.date} 收 ${CFG.ladder.anchor.close}）｜档位 ${CFG.ladder.tiers.map(t => '−' + t.drop + '%:' + t.at).join('／')}｜已破 ${broke.length ? '−' + broke.join('%、−') + '%' : '无'}${ld.enabled ? ' → **本次可补 ' + ld.amt + ' 元**（−' + ld.tier + '% 档；**台账若无「阶梯」行才执行，每档只做一次**）' : (ld.reason ? ' → 不补（' + ld.reason + '）' : (broke.length ? ' → 不补（权益已到 ' + (ld.hardCapEq * 100).toFixed(0) + '% 硬顶）' : ' → 不补（未破档：现价仍高于 −5% 档 ' + (CFG.ladder.tiers[0].at) + '）'))}${ld.room !== undefined ? '｜距 ' + (ld.hardCapEq * 100).toFixed(0) + '% 硬顶还剩 ' + ld.room + ' 元' : ''}`); }
+L.push(`[换仓§1.4f] ${out.swap.paused ? '**暂停**（' + out.swap.reason + '）' : '**可执行 ≤' + out.swap.max + ' 元**'}｜${out.swap.from}→${out.swap.to}｜权益 ${out.swap.eqPct}%（档位目标 ${out.swap.eqTargetPct}%）｜上限＝min(007045现值40% ${out.swap.cap40}，002987 到权益40%余量 ${out.swap.capConc})｜**先建仓后换仓，不得与 §1.4h 同日**`);
 L.push(`[额度] 科技上限 ${(out.techCap * 100).toFixed(0)}%×E｜科技余量 ${out.techSwap}（新增申购封顶 ${out.techNew}）｜减仓档 X(${(out.reduceAt * 100).toFixed(0)}%)=${out.redeemCap}｜X(${(out.reduceLo * 100).toFixed(0)}%)=${out.redeemLo}（⚠️ 两档 ≤0 时写「占比已达标、无须减仓」，禁止输出负数当动作；r 随 §1.4j 档位走，不再固定 0.50/0.45）｜50%余量 ${out.b50}｜40%余量 ${out.b40}｜65%余量 ${out.b65}（仅披露、非闸门）｜子弹上限 ${out.BULLET_CAP}`);
 L.push(`[回撤线] 252 日高水位×0.9 = ${out.unblockE === null ? '样本不足、不计算' : out.unblockE + '（现 E ' + out.E + '，' + (out.E >= out.unblockE ? '高出 ' : '低于 ') + Math.abs(out.E - out.unblockE).toFixed(0) + ' 元）'}｜仅披露读数：Q2 已改为迟滞状态机，回本线不再解锁「只减不加」`);
-if (out.corr.portVol !== null) L.push(`[相关] 基金间共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 样本仅 ' + out.corr.nUsed + ' 点（<60）→ 相关/组合波动只作方向参考，定案值以 20:00 版 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}%（σ 按近 ${CORR_WIN} 日算）vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}（不是 5 只）**｜按 corr≥0.80 连通归并＝${out.corr.corrGroups.length} 个敞口${out.corr.corrGroups.length <= 2 ? '（"有效独立敞口"此前按共用参照标的估为 2 个，实测更集中）' : ''}`);
+if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 相关/组合波动只作方向参考，定案值以 20:00 版 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}%（σ 按近 ${CORR_WIN} 日算）vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}（不是 5 只）**｜按 corr≥0.80 连通归并＝${out.corr.corrGroups.length} 个敞口${out.corr.corrGroups.length <= 2 ? '（"有效独立敞口"此前按共用参照标的估为 2 个，实测更集中）' : ''}`);
 L.push(`  参照标的 60 日相关：${Object.keys(out.corr.refs).map(a => `${a}~${Object.keys(out.corr.refs[a]).map(b => `${b}:${out.corr.refs[a][b]}`).join(' ')}`).join('｜')}`);
 L.push(`  基金间 60 日相关：${Object.keys(out.corr.funds).map(a => Object.keys(out.corr.funds[a]).filter(b => b > a).map(b => `${a}~${b}:${out.corr.funds[a][b]}`).join(' ')).filter(Boolean).join('｜')}`);
 if (NAV_FULL) L.push(`  [--navfull] 净值补翻 ${navFullPages} 页（每只 ${Object.values(R).length ? '' : ''}目标 ${NAV_PAGES} 页＝280 点）`);
@@ -669,7 +729,7 @@ if (ndUnparsed.length) L.push(`  ⚠️ 台账**申购行**的「下一笔同标
 const stalePending = [...new Set(ledger.filter(l => isRedeem(l) && /待确认|待到账/.test(l.status) && today && (new Date(today) - new Date(l.date)) / 864e5 <= 3).map(l => l.code))];
 if (stalePending.length) L.push(`  ⚠️ 台账近 3 日内有「待确认／待到账」的赎回行（${stalePending.join('、')}）→ **第一节份额可能尚未下调**（20:00 版按「等平台份额核对」策略会推迟改写）→ 报告必须并列「赎回前／赎回后」两套口径并取较小值出数；10-29 的 +12,762 元与 11-02 的 +4,520 元两次假缺口均由该滞后产生，其数值实为当日已赎金额本身`);
 if (uncertain.length) L.push(`[存疑待回报] 这些标的的在途委托状态未经用户确认：${uncertain.join('、')} → 动作前必须在傻瓜条里先问一句`);
-for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr}${v.coefWarn ? ' ⚠️β漂移>0.15 已改用兜底' : ''}${v.usedFb ? ' ⚠️回归失败用兜底' : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
+for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr} α${v.alpha === null ? '—' : v.alpha + '%'} t${v.tAlpha === null || v.tAlpha === undefined ? '—' : v.tAlpha}${v.coefWarn ? ' ⚠️β漂移>0.15 已改用兜底' : ''}${v.usedFb ? ' ⚠️回归失败用兜底' : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
 for (const cd in out.refs) { const r = out.refs[cd]; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${r.amtVs5dPct}%｜MA20 ${r.vma20}% MA120 ${r.vma120}%｜250低(前) ${r.min250prev} 今日创新低=${r.newLow} 连续创250日收盘新低 ${r.newLowStreak250}日｜低于前3日收盘 ${r.belowPrev3Days}日 3日累计 ${r.cumDrop3d}% → q1Alt=${r.q1Alt}（v4.9 起按 newLowStreak250≥3 真口径构造；低于前3日收盘天数仅辅助显示、不参与判级）｜距高点 ${r.vhigh250}%`); }
 const dimTxt = Object.entries(out.refs).filter(([, r]) => r.dims).map(([cd, r]) => {
   const f = v => v === true ? '+' : (v === false ? '−' : '?');
