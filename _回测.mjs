@@ -105,6 +105,8 @@ const sig = {
   'V2 波动目标×趋势': s => { const r = rets(s), sd = sdN(r, 20), m = sma(s, 200); return s.map((_, i) => { if (!sd[i] || !m[i] || s[i].c <= m[i]) return 0; return Math.min(1, 0.15 / (sd[i] * Math.sqrt(TD))); }); },
   // P1 估值分档（PB 分位）
   'P1 PB分位分档': s => s.map((b, i) => { const p = pbPctAt(b.d); if (p === null) return 0.5; return p < 20 ? 1.0 : p < 40 ? 0.75 : p < 60 ? 0.5 : p < 80 ? 0.25 : 0; }),
+  // P2 实盘档位（v6.0 落地的 50/45/35/25/15 × 趋势 0.55）——与 P1 不同，用于检验"实际在跑的参数"
+  'P2 实盘档位×趋势': s => { const m = sma(s, 200); return s.map((b, i) => { const p = pbPctAt(b.d); if (p === null) return 0.5; const base = p < 20 ? 0.50 : p < 40 ? 0.45 : p < 60 ? 0.35 : p < 80 ? 0.25 : 0.15; return base * (m[i] && b.c >= m[i] ? 1 : 0.55); }); },
   // C1 组合：趋势闸门 × 回撤梯度（趋势开→按梯度；趋势关→不超过 0.3）
   'C1 趋势×梯度': s => { const h = hiN(s, 252), m = sma(s, 200); return s.map((_, i) => { const dd = s[i].c / h[i] - 1; const base = dd > -0.05 ? 0.4 : dd > -0.12 ? 0.6 : dd > -0.20 ? 0.8 : 1.0; const trendOn = m[i] && s[i].c > m[i]; return trendOn ? base : Math.min(base, 0.4); }); },
   // C2 组合：估值 × 趋势
@@ -147,6 +149,79 @@ if (process.argv.includes('--split')) {
 
 console.log('\n## 半导体 512480（' + tech[0].d + '→' + tech[tech.length - 1].d + '）');
 pr(Object.entries(sig).map(([k, f]) => backtest(tech, f(tech), k)));
+
+// ---------------- 实盘模型（v6.0）组合回测：宽基 60% + 科技 40% ----------------
+// 与引擎同口径：每 20 个交易日复核、5pp 死区、单笔 ≤ 缺口 50%、趋势关时 ×0.55；成本 0.1%×换手。
+// 数据限制：512480 自 2019-06 才有，故组合样本从 2019-06 起（**不是 14 年**）。
+function pearson(xs, ys) {
+  const n = xs.length; if (n < 3) return null;
+  const mx = xs.reduce((a, b) => a + b, 0) / n, my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let i = 0; i < n; i++) { const a = xs[i] - mx, b = ys[i] - my; sxy += a * b; sxx += a * a; syy += b * b; }
+  return sxx > 0 && syy > 0 ? +(sxy / Math.sqrt(sxx * syy)).toFixed(3) : null;
+}
+if (process.argv.includes('--live')) {
+  const liveTier = p => p < 20 ? 0.50 : p < 40 ? 0.45 : p < 60 ? 0.35 : p < 80 ? 0.25 : 0.15;
+  const p1Tier = p => p < 20 ? 1.00 : p < 40 ? 0.75 : p < 60 ? 0.50 : p < 80 ? 0.25 : 0;
+  const wIdx = new Map(wide.map((b, i) => [b.d, i])), ma200 = sma(wide, 200);
+  const days = tech.map(b => b.d);
+  const rW = days.map(d => { const j = wIdx.get(d); return (j == null || j === 0) ? 0 : wide[j].c / wide[j - 1].c - 1; });
+  const rT = days.map((b, i) => i === 0 ? 0 : tech[i].c / tech[i - 1].c - 1);
+  const port = (tierOf, label, o = {}) => {
+    const { wideS = 0.6, techS = 0.4, recheck = 20, band = 0.05, single = 0.5, damp = 0.55, fixed = null } = o;
+    let nav = 1, peak = 1, mdd = 0, ww = 0, wt = 0, since = 999, trades = 0;
+    for (let i = 0; i < days.length; i++) {
+      nav *= (1 + ww * rW[i] + wt * rT[i]);
+      peak = Math.max(peak, nav); mdd = Math.min(mdd, nav / peak - 1);
+      since++;
+      if (since < recheck) continue;
+      since = 0;
+      const p = pbPctAt(days[i]), j = wIdx.get(days[i]);
+      const eq = ww + wt;
+      let tgt = fixed !== null ? fixed : (p === null ? null : tierOf(p) * ((j != null && ma200[j] != null && wide[j].c >= ma200[j]) ? 1 : damp));
+      if (tgt === null) continue;
+      const gap = tgt - eq;
+      if (Math.abs(gap) * 100 <= band * 100) continue;
+      const step = Math.abs(gap) * single; if (step < 0.005) continue;
+      nav *= (1 - COST * step);
+      const nw = (eq + Math.sign(gap) * step);
+      ww = nw * wideS; wt = nw * techS; trades++;
+    }
+    const yrs = (days.length - 1) / TD, cagr = Math.pow(nav, 1 / yrs) - 1;
+    console.log(`| ${label} | ${(cagr * 100).toFixed(2)} | ${(mdd * 100).toFixed(1)} | ${(cagr / Math.abs(mdd)).toFixed(2)} | ${(trades / yrs).toFixed(1)} |`);
+  };
+  console.log(`\n## 实盘模型组合回测（宽基60/科技40，${days[0]}→${days[days.length - 1]}）`);
+  console.log('| 方案 | CAGR% | 最大回撤% | Calmar | 换手/年 |');
+  console.log('|---|---|---|---|---|');
+  port(null, '静态 30/20（宽30+科20）', { fixed: 0.5 });
+  port(liveTier, '实盘档位 50/45/35/25/15 ×0.55（20日+5pp）');
+  port(liveTier, '实盘档位 不加趋势折扣', { damp: 1 });
+  port(p1Tier, 'P1 档 100/75/50/25/0 ×0.55（回测原口径）');
+  port(liveTier, '实盘档位（每日复核+5pp）', { recheck: 1 });
+  port(liveTier, '实盘档位 结构 70/30', { wideS: 0.7, techS: 0.3 });
+  port(liveTier, '实盘档位 结构 80/20', { wideS: 0.8, techS: 0.2 });
+}
+
+// ---------------- PB 分位 vs 未来 12 个月收益（文档 §一.2 的出处）----------------
+if (process.argv.includes('--corr')) {
+  const idxOf = new Map(wide.map((b, i) => [b.d, i]));
+  const dates = wide.map(b => b.d);
+  const months = [...new Set(pbW.map(x => x.d.slice(0, 7)))];
+  const rows = [];
+  for (const m of months) {
+    const obs = pbW.filter(x => x.d.slice(0, 7) === m); if (!obs.length) continue;
+    const last = obs[obs.length - 1];
+    const d = dates.filter(x => x <= last.d).pop(); if (!d) continue;
+    const i = idxOf.get(d); if (i == null || i + 242 >= wide.length) continue;
+    const h = pbW.filter(x => x.d <= last.d).map(x => x.pb); if (h.length < 100) continue;
+    const cur = h[h.length - 1];
+    rows.push({ d: last.d, pct: h.filter(v => v < cur).length / h.length * 100, fwd: (wide[i + 242].c / wide[i].c - 1) * 100 });
+  }
+  const corr = pearson(rows.map(r => r.pct), rows.map(r => r.fwd));
+  const bucket = (lo, hi) => { const a = rows.filter(r => r.pct >= lo && r.pct < hi); return { n: a.length, avg: a.length ? +(a.reduce((t, r) => t + r.fwd, 0) / a.length).toFixed(2) : null, win: a.length ? Math.round(a.filter(r => r.fwd > 0).length / a.length * 100) : null }; };
+  console.log(`\n## PB 分位 vs 未来 12 个月收益（月度样本 ${rows.length} 个，${rows[0].d}→${rows[rows.length - 1].d}）`);
+  console.log(`相关系数 ${corr}｜<10% 档 ${JSON.stringify(bucket(0, 10))}｜≥75% 档 ${JSON.stringify(bucket(75, 101))}`);
+}
 
 if (process.argv.includes('--grid')) {
   console.log('\n## 参数敏感性：MA 长度（趋势策略）');

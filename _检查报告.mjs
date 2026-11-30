@@ -85,7 +85,8 @@ else if (missOld.length === 0) ok('操作面板 6 行齐全（v5 旧标签）');
 else warn('操作面板 6 行齐全', `v6 缺：${missNew.join('')}｜v5 缺：${missOld.join('')}`);
 
 // ---------- 6b. 已废止判据不得出现（v6.0 数据重构；只警告不阻断） ----------
-const RETIRED = ['只减不加', 'S1±', 'S1（', 'S2（', 'Q4 成立', '阶梯档', '定投档'];
+// 2026-11-30 审核补全：Q1~Q5／B1／B2／S1／S2／量能门 全部废止，报告里只允许出现在「历史对照」并注明
+const RETIRED = ['只减不加', 'S1±', 'S1（', 'S2（', 'Q1（', 'Q2（', 'Q3（', 'Q4 成立', 'Q5（', 'B1', 'B2', '成交额门', '量能门', '左侧阶梯', '定投档', '再平衡卖'];
 const hitRetired = RETIRED.filter(x => raw.includes(x));
 if (hitRetired.length === 0) ok('未出现已废止判据');
 else warn('未出现已废止判据', `命中：${hitRetired.join('、')}（v6.0 已废止，若为「历史对照」请注明）`);
@@ -124,8 +125,15 @@ if (fs.existsSync(calcPath)) {
       if (need.some(v => flat.includes(v))) ok('目标仓行', `E* ${st.eqTargetPct}%｜实际 ${st.curEqPct}%｜差 ${st.gapPp}pp`);
       else bad('目标仓行', `报告未出现目标权益 ${st.eqTargetPct}%（引擎 strategyTarget）`);
     }
-    const rb = c.rebalance;
-    if (rb && rb.triggered) warn('再平衡行', 'v6.0 已把再平衡并入目标仓，此处仍触发说明权益 >55%，请人工核对');
+    const st2 = c.strategyTarget;
+    if (st2 && st2.isRecheckDay === false) {
+      const panel = lines.find(l => l.includes('【今日动作】')) || '';
+      const saysNoAct = /无动作|不动作/.test(panel);
+      const hasAction = !saysNoAct && /买入|卖出|申购|赎回/.test(panel);
+      if (hasAction) bad('非复核日不得给动作', `引擎 isRecheckDay=false（第 ${st2.tradingDaysSinceCheck} 个交易日，还需 ${st2.nextCheckInDays} 日到复核日），但面板写了动作：${panel.slice(0, 60)}…`);
+      else ok('非复核日只记录', `第 ${st2.tradingDaysSinceCheck} 个交易日，还需 ${st2.nextCheckInDays} 个交易日到复核日`);
+    } else if (st2 && st2.isRecheckDay === true) ok('复核日', `锚 ${st2.recheckAnchor}，已过 ${st2.tradingDaysSinceCheck} 个交易日`);
+    else warn('复核日门', '引擎未输出 isRecheckDay（旧引擎或日K不足）');
   } catch (e) { warn('目标仓行', '.tmp_calc.json 解析失败：' + e.message); }
 } else warn('目标仓行', '无 .tmp_calc.json → 跳过');
 
