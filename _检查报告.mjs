@@ -40,14 +40,23 @@ else if (isIntraday) warn('降级表「当日净值到齐时刻」', '盘中卡�
 else bad('降级表「当日净值到齐时刻」', '未找到该行——这是排期评估的唯一数据来源');
 
 // ---------- 3. 裸 6 位代码（表格「代码」单列 与 名称（代码） 两种合法写法除外） ----------
+// 2026-11-30 修洞：ETF/指数参照码（510300/512480/…）允许裸写——规则 §0.5 只要求「基金」写 名称（代码）。
+// 白名单来源＝_参数.json observe.mkSec + 报告常用的 ETF/指数代码，避免把参照物误判为基金裸代码。
+const REF_CODES = new Set();
+try {
+  const cfg = JSON.parse(fs.readFileSync(DIR + '_参数.json', 'utf8'));
+  for (const x of cfg.observe?.mkSec || []) REF_CODES.add(String(x.em).split('.')[1]);
+} catch (e) { /* 参数缺失时退回静态清单 */ }
+for (const c of ['159516', '561980', '588750', '588200', '515880', '588380', '159995', '512000', '510500', '159919',
+  '588000', '159915', '512710', '000016', '000905', '000852', '399001', '399005', '399006', '899050']) REF_CODES.add(c);
 const bare = [];
 lines.forEach((ln, i) => {
   let s = ln.replace(/https?:\/\/\S+/g, 'URL');            // 链接里可能含 6 位片段（如 202611），不算裸代码
   s = s.replace(/[（(]\s*\d{6}\s*[）)]/g, '（CODE）');   // 名称（代码）
   s = s.replace(/\|\s*\d{6}\s*(?=\|)/g, '|CODE|');      // 表格单列代码
   s = s.replace(/`\d{6}`/g, '`CODE`');                  // 反引号包裹（仅规则文件允许，报告仍会被下列正则捕获）
-  const m = s.match(/(?<!\d)\d{6}(?!\d)/g);
-  if (m) bare.push(`L${i + 1}: ${m.join(',')}`);
+  const m = (s.match(/(?<!\d)\d{6}(?!\d)/g) || []).filter(c => !REF_CODES.has(c));
+  if (m.length) bare.push(`L${i + 1}: ${m.join(',')}`);
 });
 if (bare.length === 0) ok('无裸 6 位代码');
 else bad('无裸 6 位代码', `${bare.length} 处｜${bare.slice(0, 8).join('；')}`);
@@ -59,8 +68,10 @@ if (hitStale.length === 0) ok('无旧数字黑名单');
 else bad('无旧数字黑名单', `命中：${hitStale.join('、')}（这些是历史快照值，出现即复述滞后）`);
 
 // ---------- 5. 模糊措辞 ----------
+// 2026-11-30 修洞：自检清单（- [x] 行）会引用禁用词本身（如「无『待定/适当/逢高』」）→ 扫正文时排除清单行与引用行。
 const VAGUE = ['适当减仓', '逢高减', '逢高加', '待定', '酌情', '看情况', '适量'];
-const hitVague = VAGUE.filter(x => raw.includes(x));
+const scanLines = lines.filter(l => !/^\s*-\s*\[[ xX]\]/.test(l) && !/无[「『]/.test(l));
+const hitVague = VAGUE.filter(x => scanLines.some(l => l.includes(x)));
 if (hitVague.length === 0) ok('无模糊措辞');
 else bad('无模糊措辞', `命中：${hitVague.join('、')}`);
 
@@ -76,7 +87,12 @@ if (fs.existsSync(calcPath)) {
   try {
     const c = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
     const need = [['E', c.E], ['TOT', c.TOT], ['Tech', c.Tech]];
-    const miss = need.filter(([, v]) => v != null && !flat.includes(String(Math.round(v))) && !raw.includes(String(v)));
+    // 2026-11-30 修洞：原比对 Math.round(v)（80474.58→80475）而报告写的是带两位小数的 80,474.58 → 恒误报；
+    // 现同时接受「整数四舍五入值」与「两位小数值」两种写法（去千分位后比对）。
+    const miss = need.filter(([, v]) => v != null
+      && !flat.includes(String(Math.round(v)))
+      && !flat.includes(Number(v).toFixed(2))
+      && !raw.includes(String(v)));
     if (miss.length === 0) ok('E/TOT/Tech 与引擎一致', `E ${c.E}｜TOT ${c.TOT}｜Tech ${c.Tech}`);
     else bad('E/TOT/Tech 与引擎一致', `报告未出现：${miss.map(([k, v]) => k + '=' + v).join('、')}（引擎 .tmp_calc.json，可能用了旧数或手算）`);
   } catch (e) { warn('E/TOT/Tech 与引擎一致', '.tmp_calc.json 解析失败：' + e.message); }
@@ -86,6 +102,17 @@ if (fs.existsSync(calcPath)) {
 const negRows = lines.filter(l => /^\s*\|/.test(l) && /赎回|卖出/.test(l) && /\|\s*[−—-]\s*[\d,]{3,}\s*\|/.test(l));
 if (negRows.length) bad('减仓金额非负', `操作卡赎回行的金额单元格为负：${negRows[0].slice(0, 70)}…（负数不得作为动作，应写「占比已达标、无须减仓」）`);
 else ok('减仓金额非负');
+
+// ---------- 9. 再平衡（v5.6.3）触发时报告必须写到 ----------
+if (fs.existsSync(calcPath)) {
+  try {
+    const c = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
+    const rb = c.rebalance;
+    if (!rb) warn('再平衡行', '引擎未输出 rebalance（旧版引擎或未升级）');
+    else if (rb.triggered && !/再平衡|卖宽基|回到 ?50%/.test(raw)) bad('再平衡行', `引擎已触发（权益 ${rb.eqPct}% > ${rb.triggerPct}%，需卖出 ${rb.need} 元），但报告未写`);
+    else ok('再平衡行', rb.triggered ? `已触发并已写（需卖 ${rb.need} 元）` : `未触发（权益 ${rb.eqPct}% ≤ ${rb.triggerPct}%）`);
+  } catch (e) { warn('再平衡行', '.tmp_calc.json 解析失败：' + e.message); }
+} else warn('再平衡行', '无 .tmp_calc.json → 跳过');
 
 // ---------- 输出 ----------
 const fails = res.filter(r => r.lv === 'FAIL');
