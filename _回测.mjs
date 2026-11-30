@@ -1,0 +1,169 @@
+#!/usr/bin/env node
+// _回测.mjs —— 数据驱动策略研究工具（2026-11-30 建，取代旧规则的经验式拼装）
+// 数据：D:/A股日报/历史数据/  （510300 自 2012-11；512480 自 2019-06；588080 自 2020-12；两市成交额自 2012-11；蛋卷 PB/PE 自 2016-11）
+// 用法：
+//   node _回测.mjs                 全部策略 × 全样本 + 四段
+//   node _回测.mjs --split         训练段(2013-01~2019-12) vs 测试段(2020-01~2026-11)
+//   node _回测.mjs --grid          参数敏感性（只跑主策略）
+// 口径：日频；仓位 w∈[0,1] 表示权益占比；调仓成本 = 0.10% × |Δw|；年化用 242 交易日；无风险利率取 0。
+import fs from 'node:fs';
+
+const HD = 'D:/A股日报/历史数据/';
+const RF = 0;             // 无风险利率
+const COST = 0.001;       // 单边换手成本
+const TD = 242;
+
+// ---------------- 数据装载 ----------------
+function loadSeries(file, key) {
+  const j = JSON.parse(fs.readFileSync(HD + file, 'utf8'));
+  const arr = Array.isArray(j.data) ? j.data : j.data[key];
+  return arr.map(b => ({ d: b.d, c: b.c, v: b.v ?? null }));
+}
+function mergeSeries(a, b) {
+  const m = new Map();
+  for (const x of [...a, ...b]) if (!m.has(x.d)) m.set(x.d, x);
+  return [...m.values()].sort((x, y) => x.d < y.d ? -1 : 1);
+}
+const main = JSON.parse(fs.readFileSync(HD + '日K-前复权.json', 'utf8')).data;
+const WIDE = mergeSeries(loadSeries('日K-510300-长历史.json'), main['510300']);
+const TECH = mergeSeries(loadSeries('日K-512480-长历史.json'), main['512480']);
+const TV = JSON.parse(fs.readFileSync(HD + '两市成交额.json', 'utf8')).data;
+const DJ = JSON.parse(fs.readFileSync(HD + '沪深300估值-蛋卷.json', 'utf8'));
+const pbW = DJ.pb.map(x => ({ d: x.d, pb: x.pb }));
+
+// 只保留交易日（成交额表有该日）
+const isTD = d => !!TV[d];
+const clean = s => s.filter(b => isTD(b.d));
+const wide = clean(WIDE), tech = clean(TECH);
+console.log(`数据：宽基510300 ${wide[0].d}→${wide[wide.length - 1].d}（${wide.length} 日）｜半导体512480 ${tech[0].d}→${tech[tech.length - 1].d}（${tech.length} 日）`);
+
+// ---------------- 基础工具 ----------------
+const rets = s => s.map((b, i) => i === 0 ? 0 : (b.c / s[i - 1].c - 1));
+const sma = (s, n) => s.map((_, i) => { if (i < n - 1) return null; let t = 0; for (let j = i - n + 1; j <= i; j++) t += s[j].c; return t / n; });
+const sofar = (s, n, f) => s.map((_, i) => { if (i < n) return null; let t = f(x => x); return t; });
+const hiN = (s, n) => s.map((_, i) => { const st = Math.max(0, i - n + 1); let h = -Infinity; for (let j = st; j <= i; j++) h = Math.max(h, s[j].c); return h; });
+const sdN = (r, n) => r.map((_, i) => { if (i < n) return null; const st = i - n + 1; const a = r.slice(st, i + 1); const m = a.reduce((x, y) => x + y, 0) / a.length; return Math.sqrt(a.reduce((t, x) => t + (x - m) ** 2, 0) / (a.length - 1)); });
+
+// PB 分位（用当时可见的历史分位，避免前视）
+const pbPctAt = d => {
+  const h = pbW.filter(x => x.d <= d).map(x => x.pb);
+  if (h.length < 100) return null;
+  const cur = h[h.length - 1];
+  return h.filter(v => v < cur).length / h.length * 100;
+};
+
+// ---------------- 回测引擎 ----------------
+// w[i] 由 i-1 日信息决定，作用于 i 日收益（无前视）
+function backtest(s, w, label) {
+  const r = rets(s);
+  let nav = 1, peak = 1, mdd = 0, investedDays = 0, switches = 0, prev = 0;
+  const navs = [];
+  for (let i = 1; i < s.length; i++) {
+    const wt = w[i - 1] ?? 0;
+    const turn = Math.abs(wt - prev);
+    if (turn > 1e-9) switches++;
+    const gross = wt * r[i] - COST * turn;
+    nav *= (1 + gross);
+    prev = wt;
+    if (wt > 0.01) investedDays++;
+    peak = Math.max(peak, nav);
+    mdd = Math.min(mdd, nav / peak - 1);
+    navs.push(nav);
+  }
+  const yrs = (s.length - 1) / TD;
+  const cagr = Math.pow(nav, 1 / yrs) - 1;
+  const act = navs.map((v, i) => i === 0 ? v - 1 : v / navs[i - 1] - 1).filter((_, i) => w[i] > 0.001);
+  const mu = act.length ? act.reduce((a, b) => a + b, 0) / act.length : 0;
+  const sd = act.length > 1 ? Math.sqrt(act.reduce((t, x) => t + (x - mu) ** 2, 0) / (act.length - 1)) * Math.sqrt(TD) : 0;
+  const sharpe = sd > 0 ? (cagr - RF) / sd : null;
+  return {
+    label, cagr: +(cagr * 100).toFixed(2), vol: +(sd * 100).toFixed(1), mdd: +(mdd * 100).toFixed(1),
+    calmar: mdd < 0 ? +(cagr / Math.abs(mdd)).toFixed(2) : null, sharpe: sharpe === null ? null : +sharpe.toFixed(2),
+    invest: +(investedDays / (s.length - 1) * 100).toFixed(0), sw: +(switches / yrs).toFixed(1), nav: +nav.toFixed(3)
+  };
+}
+
+// ---------------- 策略族（每个只 0~2 个参数）----------------
+const sig = {
+  'B&H 100%': s => new Array(s.length).fill(1),
+  'B&H 50%': s => new Array(s.length).fill(0.5),
+  // T1 长均线趋势：站上 MA200 才持有
+  'T1 收盘>MA200': s => { const m = sma(s, 200); return s.map((_, i) => m[i] && s[i].c > m[i] ? 1 : 0); },
+  // T2 双均线：MA50>MA200 且 收盘>MA200
+  'T2 MA50>MA200且>MA200': s => { const m50 = sma(s, 50), m200 = sma(s, 200); return s.map((_, i) => (m50[i] && m200[i] && m50[i] > m200[i] && s[i].c > m200[i]) ? 1 : 0); },
+  // T3 12-1 动量
+  'T3 12月动量>0': s => s.map((_, i) => i >= 252 ? (s[i].c > s[i - 252].c ? 1 : 0) : 0),
+  // T4 趋势+缓冲带：收盘>MA200×1.02 进、<MA200×0.98 出（迟滞）
+  'T4 MA200迟滞±2%': s => { const m = sma(s, 200); let st = 0; return s.map((_, i) => { if (!m[i]) return 0; if (s[i].c > m[i] * 1.02) st = 1; else if (s[i].c < m[i] * 0.98) st = 0; return st; }); },
+  // D1 回撤梯度（越跌越买）
+  'D1 回撤梯度': s => { const h = hiN(s, 252); return s.map((_, i) => { const dd = s[i].c / h[i] - 1; return dd > -0.05 ? 0.3 : dd > -0.12 ? 0.5 : dd > -0.20 ? 0.7 : 1.0; }); },
+  // D2 回撤梯度+长期均线过滤（只在 MA200 上方加满）
+  'D2 梯度×趋势': s => { const h = hiN(s, 252), m = sma(s, 200); return s.map((_, i) => { const dd = s[i].c / h[i] - 1; let w = dd > -0.05 ? 0.3 : dd > -0.12 ? 0.5 : dd > -0.20 ? 0.7 : 1.0; if (m[i] && s[i].c < m[i]) w = Math.min(w, 0.5); return w; }); },
+  // V1 波动目标 15%
+  'V1 波动目标15%': s => { const r = rets(s), sd = sdN(r, 20); return s.map((_, i) => { if (!sd[i] || sd[i] <= 0) return 0; const ann = sd[i] * Math.sqrt(TD); return Math.min(1, 0.15 / ann); }); },
+  // V2 波动目标 + 趋势（趋势不开则 0）
+  'V2 波动目标×趋势': s => { const r = rets(s), sd = sdN(r, 20), m = sma(s, 200); return s.map((_, i) => { if (!sd[i] || !m[i] || s[i].c <= m[i]) return 0; return Math.min(1, 0.15 / (sd[i] * Math.sqrt(TD))); }); },
+  // P1 估值分档（PB 分位）
+  'P1 PB分位分档': s => s.map((b, i) => { const p = pbPctAt(b.d); if (p === null) return 0.5; return p < 20 ? 1.0 : p < 40 ? 0.75 : p < 60 ? 0.5 : p < 80 ? 0.25 : 0; }),
+  // C1 组合：趋势闸门 × 回撤梯度（趋势开→按梯度；趋势关→不超过 0.3）
+  'C1 趋势×梯度': s => { const h = hiN(s, 252), m = sma(s, 200); return s.map((_, i) => { const dd = s[i].c / h[i] - 1; const base = dd > -0.05 ? 0.4 : dd > -0.12 ? 0.6 : dd > -0.20 ? 0.8 : 1.0; const trendOn = m[i] && s[i].c > m[i]; return trendOn ? base : Math.min(base, 0.4); }); },
+  // C2 组合：估值 × 趋势
+  'C2 估值×趋势': s => { const m = sma(s, 200); return s.map((b, i) => { const p = pbPctAt(b.d); const val = p === null ? 0.5 : (p < 20 ? 1.0 : p < 40 ? 0.8 : p < 60 ? 0.5 : p < 80 ? 0.2 : 0); const trendOn = m[i] && s[i].c > m[i]; return trendOn ? val : val * 0.5; }); },
+  // C3 三因子等权：趋势 + 估值 + 回撤，各 1/3
+  'C3 趋势+估值+回撤': s => { const m = sma(s, 200), h = hiN(s, 252); return s.map((b, i) => { const p = pbPctAt(b.d); const t = m[i] && s[i].c > m[i] ? 1 : 0.3; const v = p === null ? 0.5 : (p < 20 ? 1 : p < 40 ? 0.8 : p < 60 ? 0.5 : p < 80 ? 0.2 : 0); const dd = s[i].c / h[i] - 1; const d = dd > -0.05 ? 0.4 : dd > -0.12 ? 0.6 : dd > -0.20 ? 0.8 : 1.0; return (t + v + d) / 3; }); },
+};
+
+// ---------------- 输出 ----------------
+const head = ['策略', 'CAGR%', '波动%', '最大回撤%', 'Calmar', 'Sharpe', '持仓%', '换手/年'];
+const pr = rows => {
+  console.log('| ' + head.join(' | ') + ' |');
+  console.log('|' + head.map(() => '---').join('|') + '|');
+  for (const r of rows) console.log(`| ${r.label} | ${r.cagr} | ${r.vol} | ${r.mdd} | ${r.calmar ?? '—'} | ${r.sharpe ?? '—'} | ${r.invest} | ${r.sw} |`);
+};
+const sub = (s, a, b) => s.filter(x => x.d >= a && x.d <= b);
+
+console.log('\n## 全样本（510300，' + wide[0].d + '→' + wide[wide.length - 1].d + '）');
+pr(Object.entries(sig).map(([k, f]) => backtest(wide, f(wide), k)));
+
+console.log('\n## 四段稳定性（CAGR% / 最大回撤%）');
+const segs = [['2013-01-01', '2016-12-31'], ['2017-01-01', '2019-12-31'], ['2020-01-01', '2022-12-31'], ['2023-01-01', '2026-12-31']];
+console.log('| 策略 | 2013-16 | 2017-19 | 2020-22 | 2023-26 |');
+console.log('|---|---|---|---|---|');
+for (const [k, f] of Object.entries(sig)) {
+  const cells = segs.map(([a, b]) => { const ss = sub(wide, a, b); if (ss.length < 40) return '—'; const r = backtest(ss, f(ss), k); return `${r.cagr}/${r.mdd}`; });
+  console.log(`| ${k} | ${cells.join(' | ')} |`);
+}
+
+if (process.argv.includes('--split')) {
+  console.log('\n## 样本外检验：训练 2013-01~2019-12 ｜ 测试 2020-01~2026-11');
+  console.log('| 策略 | 训练 CAGR/回撤/Calmar | 测试 CAGR/回撤/Calmar |');
+  console.log('|---|---|---|');
+  for (const [k, f] of Object.entries(sig)) {
+    const tr = sub(wide, '2013-01-01', '2019-12-31'), te = sub(wide, '2020-01-01', '2026-12-31');
+    const a = backtest(tr, f(tr), k), b = backtest(te, f(te), k);
+    console.log(`| ${k} | ${a.cagr}/${a.mdd}/${a.calmar} | ${b.cagr}/${b.mdd}/${b.calmar} |`);
+  }
+}
+
+console.log('\n## 半导体 512480（' + tech[0].d + '→' + tech[tech.length - 1].d + '）');
+pr(Object.entries(sig).map(([k, f]) => backtest(tech, f(tech), k)));
+
+if (process.argv.includes('--grid')) {
+  console.log('\n## 参数敏感性：MA 长度（趋势策略）');
+  console.log('| MA | CAGR% | 回撤% | Calmar |');
+  console.log('|---|---|---|---|');
+  for (const n of [100, 120, 150, 200, 250, 300]) {
+    const m = sma(wide, n);
+    const r = backtest(wide, wide.map((b, i) => m[i] && b.c > m[i] ? 1 : 0), 'MA' + n);
+    console.log(`| ${n} | ${r.cagr} | ${r.mdd} | ${r.calmar} |`);
+  }
+  console.log('\n## 参数敏感性：回撤梯度阈值');
+  console.log('| 阈值 | CAGR% | 回撤% | Calmar |');
+  console.log('|---|---|---|---|');
+  for (const step of [7, 10, 12, 15, 20]) {
+    const h = hiN(wide, 252);
+    const w = wide.map((b, i) => { const dd = b.c / h[i] - 1; if (dd > -step * 0.005) return 0.3; if (dd > -step * 0.012) return 0.5; if (dd > -step * 0.02) return 0.7; return 1.0; });
+    const r = backtest(wide, w, 'step' + step);
+    console.log(`| −${step}% / −${(step * 2.4).toFixed(0)}% / −${(step * 4).toFixed(0)}% | ${r.cagr} | ${r.mdd} | ${r.calmar} |`);
+  }
+}

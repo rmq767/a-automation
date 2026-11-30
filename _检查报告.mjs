@@ -75,11 +75,20 @@ const hitVague = VAGUE.filter(x => scanLines.some(l => l.includes(x)));
 if (hitVague.length === 0) ok('无模糊措辞');
 else bad('无模糊措辞', `命中：${hitVague.join('、')}`);
 
-// ---------- 6. 操作面板 6 行 ----------
-const PANEL = ['【级别】', '【今日动作】', '【买什么】', '【卖什么】', '【成交方式】', '【明日核对】'];
-const missPanel = PANEL.filter(x => !raw.includes(x));
-if (missPanel.length === 0) ok('操作面板 6 行齐全');
-else warn('操作面板 6 行齐全', `缺：${missPanel.join('')}（盘中卡可缺，复盘版必填）`);
+// ---------- 6. 操作面板 6 行（v6.0 新标签优先，兼容旧标签） ----------
+const PANEL_NEW = ['【目标仓】', '【今日动作】', '【买什么】', '【卖什么】', '【成交方式】', '【下次复核】'];
+const PANEL_OLD = ['【级别】', '【今日动作】', '【买什么】', '【卖什么】', '【成交方式】', '【明日核对】'];
+const missNew = PANEL_NEW.filter(x => !raw.includes(x));
+const missOld = PANEL_OLD.filter(x => !raw.includes(x));
+if (missNew.length === 0) ok('操作面板 6 行齐全（v6.0 标签）');
+else if (missOld.length === 0) ok('操作面板 6 行齐全（v5 旧标签）');
+else warn('操作面板 6 行齐全', `v6 缺：${missNew.join('')}｜v5 缺：${missOld.join('')}`);
+
+// ---------- 6b. 已废止判据不得出现（v6.0 数据重构；只警告不阻断） ----------
+const RETIRED = ['只减不加', 'S1±', 'S1（', 'S2（', 'Q4 成立', '阶梯档', '定投档'];
+const hitRetired = RETIRED.filter(x => raw.includes(x));
+if (hitRetired.length === 0) ok('未出现已废止判据');
+else warn('未出现已废止判据', `命中：${hitRetired.join('、')}（v6.0 已废止，若为「历史对照」请注明）`);
 
 // ---------- 7. 与引擎 .tmp_calc.json 的 E/TOT 一致性 ----------
 const calcPath = DIR + '.tmp_calc.json';
@@ -103,16 +112,22 @@ const negRows = lines.filter(l => /^\s*\|/.test(l) && /赎回|卖出/.test(l) &&
 if (negRows.length) bad('减仓金额非负', `操作卡赎回行的金额单元格为负：${negRows[0].slice(0, 70)}…（负数不得作为动作，应写「占比已达标、无须减仓」）`);
 else ok('减仓金额非负');
 
-// ---------- 9. 再平衡（v5.6.3）触发时报告必须写到 ----------
+// ---------- 9. 目标仓与引擎一致（v6.0 唯一决策段） ----------
 if (fs.existsSync(calcPath)) {
   try {
     const c = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
+    const st = c.strategyTarget;
+    if (!st) warn('目标仓行', '引擎未输出 strategyTarget（旧版引擎）');
+    else if (st.eqTargetPct === null) ok('目标仓行', '估值缺失，引擎已降级（报告须写「本日不产生动作」）');
+    else {
+      const need = [String(st.eqTargetPct), Number(st.eqTargetPct).toFixed(1)];
+      if (need.some(v => flat.includes(v))) ok('目标仓行', `E* ${st.eqTargetPct}%｜实际 ${st.curEqPct}%｜差 ${st.gapPp}pp`);
+      else bad('目标仓行', `报告未出现目标权益 ${st.eqTargetPct}%（引擎 strategyTarget）`);
+    }
     const rb = c.rebalance;
-    if (!rb) warn('再平衡行', '引擎未输出 rebalance（旧版引擎或未升级）');
-    else if (rb.triggered && !/再平衡|卖宽基|回到 ?50%/.test(raw)) bad('再平衡行', `引擎已触发（权益 ${rb.eqPct}% > ${rb.triggerPct}%，需卖出 ${rb.need} 元），但报告未写`);
-    else ok('再平衡行', rb.triggered ? `已触发并已写（需卖 ${rb.need} 元）` : `未触发（权益 ${rb.eqPct}% ≤ ${rb.triggerPct}%）`);
-  } catch (e) { warn('再平衡行', '.tmp_calc.json 解析失败：' + e.message); }
-} else warn('再平衡行', '无 .tmp_calc.json → 跳过');
+    if (rb && rb.triggered) warn('再平衡行', 'v6.0 已把再平衡并入目标仓，此处仍触发说明权益 >55%，请人工核对');
+  } catch (e) { warn('目标仓行', '.tmp_calc.json 解析失败：' + e.message); }
+} else warn('目标仓行', '无 .tmp_calc.json → 跳过');
 
 // ---------- 输出 ----------
 const fails = res.filter(r => r.lv === 'FAIL');

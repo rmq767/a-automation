@@ -454,7 +454,8 @@ for (const s in kl) {
   };
   refs[cd] = {
     name: sn ? sn.f14 : null, price, chg: sn ? sn.f3 : null, liangbi: sn ? sn.f10 : null, amount: todayAmt, turnover: sn ? sn.f8 : null,
-    ma20: m(20), ma60: m(60), ma120: m(120), vma20: price && m(20) ? +((price / m(20) - 1) * 100).toFixed(2) : null,
+    ma20: m(20), ma60: m(60), ma120: m(120), ma200: m(200), vma20: price && m(20) ? +((price / m(20) - 1) * 100).toFixed(2) : null,
+    vma200: price && m(200) ? +((price / m(200) - 1) * 100).toFixed(2) : null,
     vma120: price && m(120) ? +((price / m(120) - 1) * 100).toFixed(2) : null,
     aboveMA20Streak: aboveStreak(20, 5), aboveMA120Streak: aboveStreak(120, 5), belowMA120Streak: belowStreak(120, 5),
     min250prev: Math.min(...lows), newLow: price !== null && price < Math.min(...lows),
@@ -751,6 +752,37 @@ const out = {
       : `未触发（权益 ${(eqPctNow * 100).toFixed(2)}% ≤ ${(trig * 100).toFixed(0)}%）`)
   };
 }
+// ---------- 8e. 策略目标仓（v6.0 数据重构：估值定中枢 × 趋势折扣；取代旧 Q1~Q5/B1~B2/阶梯/定投分档）----------
+{
+  const ST = CFG.strategy || {};
+  const tiers = ST.pbTiers || [[20, 0.50], [40, 0.45], [60, 0.35], [80, 0.25], [100, 0.15]];
+  const pb = evaOut.ok ? +(evaOut.pb * 100).toFixed(1) : null;
+  const tier = pb === null ? null : (tiers.find(([hi]) => pb < hi) || tiers[tiers.length - 1]);
+  const refC = refs[ST.trendRef || '510300'] || {};
+  const maN = ST.trendMa || 200;
+  const maVal = maN === 200 ? refC.ma200 : null;
+  const trendOn = maVal !== null && maVal !== undefined && refC.price !== null ? refC.price > maVal : null;
+  const damp = ST.trendOffFactor ?? 0.55;
+  const eqBase = tier ? tier[1] : null;
+  const eqTarget = eqBase === null ? null : +(eqBase * (trendOn ? 1 : damp) * 100).toFixed(2);
+  const wideShare = ST.wideShare ?? 0.6, techShare = ST.techShare ?? 0.4;
+  const curPct = +(E / TOT * 100).toFixed(2);
+  const gapPp = eqTarget === null ? null : +(eqTarget - curPct).toFixed(2);
+  const db = ST.deadbandPp ?? 5;
+  const act = gapPp === null ? false : Math.abs(gapPp) > db;
+  const needYuan = eqTarget === null ? null : +((eqTarget / 100) * TOT - E).toFixed(0);
+  const single = needYuan === null ? null : Math.floor(Math.abs(needYuan) * (ST.maxSingleTradeOfGap ?? 0.5) / 100) * 100;
+  out.strategyTarget = {
+    pbPct: pb, tierThreshold: tier ? tier[0] : null, eqBasePct: eqBase === null ? null : +(eqBase * 100).toFixed(0),
+    trendRef: ST.trendRef || '510300', trendMa: maN, trendOn, trendOffFactor: damp,
+    eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single,
+    wideTargetYuan: eqTarget === null ? null : +(eqTarget / 100 * TOT * wideShare).toFixed(0),
+    techTargetYuan: eqTarget === null ? null : +(eqTarget / 100 * TOT * techShare).toFixed(0),
+    wideCurYuan: +(E - Tech).toFixed(0), techCurYuan: +Tech.toFixed(0),
+    note: pb === null ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
+      : `PB 分位 ${pb}% → 档位 ${(eqBase * 100).toFixed(0)}%｜${ST.trendRef || '510300'} ${refC.price} vs MA${maN} ${maVal} → 趋势${trendOn ? '开（系数 1.0）' : `关（×${damp}）`} → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp ${act ? '＞' : '≤'} 死区 ${db}pp → **${act ? (gapPp > 0 ? '买入' : '卖出') + ' ' + Math.abs(needYuan) + ' 元（本次单笔 ≤' + single + ' 元）' : '不动作'}**`
+  };
+}
 fs.writeFileSync(DIR + '.tmp_calc.json', JSON.stringify(out, null, 1));
 fs.writeFileSync(DIR + '.tmp_raw.json', JSON.stringify(R));
 
@@ -779,6 +811,7 @@ L.push(`[缺口分批] ${out.gap.enabled ? '**本周 ' + out.gap.amount + ' 元*
 if (CFG.ladder && CFG.ladder.enabled) { const ld = out.ladder, broke = ld.broke || []; L.push(`[左侧阶梯] 510300 现 ${ld.px}（${ld.pxBasis || ''}；锚 ${CFG.ladder.anchor.date} 收 ${CFG.ladder.anchor.close}）｜档位 ${CFG.ladder.tiers.map(t => '−' + t.drop + '%:' + t.at).join('／')}｜已破 ${broke.length ? '−' + broke.join('%、−') + '%' : '无'}${ld.enabled ? ' → **本次可补 ' + ld.amt + ' 元**（−' + ld.tier + '% 档；**台账若无「阶梯」行才执行，每档只做一次**）' : (ld.reason ? ' → 不补（' + ld.reason + '）' : (broke.length ? ' → 不补（权益已到 ' + (ld.hardCapEq * 100).toFixed(0) + '% 硬顶）' : ' → 不补（未破档：现价仍高于 −5% 档 ' + (CFG.ladder.tiers[0].at) + '）'))}${ld.room !== undefined ? '｜距 ' + (ld.hardCapEq * 100).toFixed(0) + '% 硬顶还剩 ' + ld.room + ' 元' : ''}`); }
 L.push(`[换仓§1.4f] ${out.swap.paused ? '**暂停**（' + out.swap.reason + '）' : '**可执行 ≤' + out.swap.max + ' 元**'}｜${out.swap.from}→${out.swap.to}｜权益 ${out.swap.eqPct}%（档位目标 ${out.swap.eqTargetPct}%）｜上限＝min(007045现值40% ${out.swap.cap40}，002987 到权益40%余量 ${out.swap.capConc})｜**先建仓后换仓，不得与 §1.4h 同日**`);
 L.push(`[再平衡§1.2] ${out.rebalance.triggered ? '**触发：需卖出 ' + out.rebalance.need + ' 元**' : '未触发'}｜权益 ${out.rebalance.eqPct}% vs 阈值 ${out.rebalance.triggerPct}% → 目标 ${out.rebalance.targetPct}%｜${out.rebalance.note}${out.rebalance.plan.length ? '｜计划 ' + out.rebalance.plan.map(p => `${p.name}（${p.code}）${p.amt} 元≈${p.shares} 份（单笔上限 ${p.cap40}）`).join('；') : ''}`);
+L.push(`[策略目标] ${out.strategyTarget.note}${out.strategyTarget.eqTargetPct === null ? '' : `｜结构 宽基 ${(out.strategyTarget.wideTargetYuan / 1e4).toFixed(1)} 万／科技 ${(out.strategyTarget.techTargetYuan / 1e4).toFixed(1)} 万；现 宽基 ${(out.strategyTarget.wideCurYuan / 1e4).toFixed(1)} 万／科技 ${(out.strategyTarget.techCurYuan / 1e4).toFixed(1)} 万`}`);
 L.push(`[额度] 科技上限 ${(out.techCap * 100).toFixed(0)}%×E｜科技余量 ${out.techSwap}（新增申购封顶 ${out.techNew}）｜减仓档 X(${(out.reduceAt * 100).toFixed(0)}%)=${out.redeemCap}｜X(${(out.reduceLo * 100).toFixed(0)}%)=${out.redeemLo}（⚠️ 两档 ≤0 时写「占比已达标、无须减仓」，禁止输出负数当动作；r 随 §1.4j 档位走，不再固定 0.50/0.45）｜50%余量 ${out.b50}｜40%余量 ${out.b40}｜65%余量 ${out.b65}（仅披露、非闸门）｜子弹上限 ${out.BULLET_CAP}`);
 L.push(`[回撤线] 252 日高水位×0.9 = ${out.unblockE === null ? '样本不足、不计算' : out.unblockE + '（现 E ' + out.E + '，' + (out.E >= out.unblockE ? '高出 ' : '低于 ') + Math.abs(out.E - out.unblockE).toFixed(0) + ' 元）'}｜仅披露读数：Q2 已改为迟滞状态机，回本线不再解锁「只减不加」`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 相关/组合波动只作方向参考，定案值以 20:00 版 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}%（σ 按近 ${CORR_WIN} 日算）vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}（不是 5 只）**｜按 corr≥0.80 连通归并＝${out.corr.corrGroups.length} 个敞口${out.corr.corrGroups.length <= 2 ? '（"有效独立敞口"此前按共用参照标的估为 2 个，实测更集中）' : ''}`);
