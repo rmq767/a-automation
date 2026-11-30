@@ -725,6 +725,32 @@ const out = {
     reason: !eqGate ? `权益 ${(E / TOT * 100).toFixed(2)}% < 建仓终点 ${(_GAP_TARGET * 100).toFixed(0)}%（min(档位目标,35%)）→ 先由定投/缺口建仓` : (max <= 0 ? '002987 已达权益 40% 上限' : '可执行')
   };
 }
+// ---------- 8d. 权益漂移再平衡（v5.6.3，2026-11-30 5 年网格实测后启用；卖出宽基、F=0、不计减仓）----------
+{
+  const DR = (TH.drift) || {};
+  const on = DR.rebEnabled !== false;
+  const trig = DR.rebTrigger ?? 0.55, tgt = DR.rebTarget ?? 0.50;
+  const gap = DR.rebMinGapDays ?? 5, capOfVal = DR.rebSingleCapOfValue ?? 0.4;
+  const eqPctNow = E / TOT;
+  const need = +Math.max(0, E - tgt * TOT).toFixed(0);
+  const plan = []; let remain = need;
+  if (on && eqPctNow > trig) {
+    for (const code of (DR.rebSellOrder || ['007045', '002987'])) {
+      if (remain < 100) break;
+      const v = V[code]; if (!v || v.error) continue;
+      const amt = Math.floor(Math.min(v.val * capOfVal, remain) / 100) * 100;
+      if (amt >= 100) { plan.push({ code, name: v.name, amt, shares: +(amt / v.est).toFixed(2), cap40: +v.cap40 }); remain -= amt; }
+    }
+  }
+  out.rebalance = {
+    enabled: on, triggered: on && eqPctNow > trig,
+    eqPct: +(eqPctNow * 100).toFixed(2), triggerPct: +(trig * 100).toFixed(0), targetPct: +(tgt * 100).toFixed(0),
+    need, plan, shortfall: remain >= 100 ? +remain.toFixed(0) : 0, minGapDays: gap,
+    note: !on ? '未启用' : (eqPctNow > trig
+      ? `权益 ${(eqPctNow * 100).toFixed(2)}% > ${(trig * 100).toFixed(0)}% → 卖出宽基合计 ${need} 元回到 ${(tgt * 100).toFixed(0)}%（F=0、不计减仓、不触发 Q2）${remain >= 100 ? `；⚠️ 单批受 40% 现值上限，余 ${remain.toFixed(0)} 元需间隔 ≥${gap} 交易日再卖` : ''}｜⛔ 若当日 Q1(S-) 成立则顺延至下一交易日`
+      : `未触发（权益 ${(eqPctNow * 100).toFixed(2)}% ≤ ${(trig * 100).toFixed(0)}%）`)
+  };
+}
 fs.writeFileSync(DIR + '.tmp_calc.json', JSON.stringify(out, null, 1));
 fs.writeFileSync(DIR + '.tmp_raw.json', JSON.stringify(R));
 
@@ -752,6 +778,7 @@ L.push(`[定投日] 今日 ${today || '未知'} 周${_wdName(_wd)}（上一交�
 L.push(`[缺口分批] ${out.gap.enabled ? '**本周 ' + out.gap.amount + ' 元**（' + out.gap.reason + '；约 ' + out.gap.batches + ' 批、封顶 ' + out.gap.cap + ' 元/周）' : '未启动（' + out.gap.reason + '）'}｜G40（0.40×TOT−E）＝${out.gap.g40}｜到档位目标（${out.gap.eqTargetPct}%）剩余 ${out.gap.roomTarget}｜PB 分位 ${out.gap.pbPct === null || out.gap.pbPct === undefined ? '—' : (out.gap.pbPct * 100).toFixed(1) + '%'}（门槛 <${CFG.dca.gap.pbMaxPct}%）`);
 if (CFG.ladder && CFG.ladder.enabled) { const ld = out.ladder, broke = ld.broke || []; L.push(`[左侧阶梯] 510300 现 ${ld.px}（${ld.pxBasis || ''}；锚 ${CFG.ladder.anchor.date} 收 ${CFG.ladder.anchor.close}）｜档位 ${CFG.ladder.tiers.map(t => '−' + t.drop + '%:' + t.at).join('／')}｜已破 ${broke.length ? '−' + broke.join('%、−') + '%' : '无'}${ld.enabled ? ' → **本次可补 ' + ld.amt + ' 元**（−' + ld.tier + '% 档；**台账若无「阶梯」行才执行，每档只做一次**）' : (ld.reason ? ' → 不补（' + ld.reason + '）' : (broke.length ? ' → 不补（权益已到 ' + (ld.hardCapEq * 100).toFixed(0) + '% 硬顶）' : ' → 不补（未破档：现价仍高于 −5% 档 ' + (CFG.ladder.tiers[0].at) + '）'))}${ld.room !== undefined ? '｜距 ' + (ld.hardCapEq * 100).toFixed(0) + '% 硬顶还剩 ' + ld.room + ' 元' : ''}`); }
 L.push(`[换仓§1.4f] ${out.swap.paused ? '**暂停**（' + out.swap.reason + '）' : '**可执行 ≤' + out.swap.max + ' 元**'}｜${out.swap.from}→${out.swap.to}｜权益 ${out.swap.eqPct}%（档位目标 ${out.swap.eqTargetPct}%）｜上限＝min(007045现值40% ${out.swap.cap40}，002987 到权益40%余量 ${out.swap.capConc})｜**先建仓后换仓，不得与 §1.4h 同日**`);
+L.push(`[再平衡§1.2] ${out.rebalance.triggered ? '**触发：需卖出 ' + out.rebalance.need + ' 元**' : '未触发'}｜权益 ${out.rebalance.eqPct}% vs 阈值 ${out.rebalance.triggerPct}% → 目标 ${out.rebalance.targetPct}%｜${out.rebalance.note}${out.rebalance.plan.length ? '｜计划 ' + out.rebalance.plan.map(p => `${p.name}（${p.code}）${p.amt} 元≈${p.shares} 份（单笔上限 ${p.cap40}）`).join('；') : ''}`);
 L.push(`[额度] 科技上限 ${(out.techCap * 100).toFixed(0)}%×E｜科技余量 ${out.techSwap}（新增申购封顶 ${out.techNew}）｜减仓档 X(${(out.reduceAt * 100).toFixed(0)}%)=${out.redeemCap}｜X(${(out.reduceLo * 100).toFixed(0)}%)=${out.redeemLo}（⚠️ 两档 ≤0 时写「占比已达标、无须减仓」，禁止输出负数当动作；r 随 §1.4j 档位走，不再固定 0.50/0.45）｜50%余量 ${out.b50}｜40%余量 ${out.b40}｜65%余量 ${out.b65}（仅披露、非闸门）｜子弹上限 ${out.BULLET_CAP}`);
 L.push(`[回撤线] 252 日高水位×0.9 = ${out.unblockE === null ? '样本不足、不计算' : out.unblockE + '（现 E ' + out.E + '，' + (out.E >= out.unblockE ? '高出 ' : '低于 ') + Math.abs(out.E - out.unblockE).toFixed(0) + ' 元）'}｜仅披露读数：Q2 已改为迟滞状态机，回本线不再解锁「只减不加」`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 相关/组合波动只作方向参考，定案值以 20:00 版 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}%（σ 按近 ${CORR_WIN} 日算）vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}（不是 5 只）**｜按 corr≥0.80 连通归并＝${out.corr.corrGroups.length} 个敞口${out.corr.corrGroups.length <= 2 ? '（"有效独立敞口"此前按共用参照标的估为 2 个，实测更集中）' : ''}`);
