@@ -570,7 +570,10 @@ const out = {
   const px = refC.price ?? null;
   const trendKnown = maVal !== null && px !== null;
   const trendOn = trendKnown ? px >= maVal : null;   // 文档口径＝收盘 ≥ MA200
-  const damp = ST.trendOffFactor ?? 0.55;
+  // v6.2（2026-12-01）：底部区（PB 分位 < trendBoldPbBelow）趋势不打折，其余维持 trendOffFactor
+  const boldBelow = ST.trendBoldPbBelow ?? 20;
+  const boldDamp = ST.trendOffFactorBold ?? 1.0;
+  const damp = (pb !== null && pb < boldBelow) ? boldDamp : (ST.trendOffFactor ?? 0.55);
   const cap = ST.equityHardCapPct ?? 50;
   const eqTargetFrac = (eqBase === null || !trendKnown) ? null
     : Math.min(eqBase * (trendOn ? 1 : damp), cap / 100);
@@ -621,7 +624,7 @@ const out = {
 
   const head = pb === null
     ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
-    : `PB 分位 ${pb}%${pbE !== null ? `（扩张窗口口径 ${pbE}%）` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? ` ⚠️ 两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
+    : `PB 分位 ${pb}%${pbE !== null ? `（扩张窗口口径 ${pbE}%）` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? ` ⚠️ 两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pb !== null && pb < boldBelow ? '，PB<20% 底部区不打折' : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
   const tail = eqTarget === null ? '（趋势/估值数据不全，本次不出动作）'
     : (!beyond ? ` ≤ 死区 ${db}pp → **不动作**`
       : (isRecheckDay === null ? ` ＞ 死区 ${db}pp，但复核日无法判断（日K不足）→ 只记录、不动作`
