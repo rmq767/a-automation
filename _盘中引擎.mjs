@@ -6,7 +6,8 @@
 // 板块 f62 无腾讯等价口径 → 失败即标「未获取到」，不得用近似值冒充（v6.0 起资金流只作展示，不入判据）。
 // 份额/名称一律从 持仓档案.md 解析；「在途/近期委托台账」自动转成屏蔽名单，防止同标的重复动作。
 // v1.2（2026-11-04 审计落地）：① 新增 --navfull；② 新增相关矩阵输出（知识库 02 §7 自 2026-10-15 起的建议，纯本地计算零新增请求）。
-// v6.0（2026-11-30 数据重构）：引擎只保留**一套决策**＝`[策略目标]`（PB 分位定档 × 510300 趋势折扣，20 个交易日复核 + 5pp 死区）。
+// v6.0（2026-11-30 数据重构）：引擎只保留**一套决策**＝`[策略目标]`（PB 分位定档 × 510300 趋势折扣，5pp 死区）。
+// v6.3（2026-12-01 用户指令）：复核日闸门取消（checkEveryTradingDays=1），每交易日按差额判定；20 日仅作模型纸面复议周期。
 //   已删除 Q1~Q5／B1-B2／左侧阶梯／定投分档／缺口分批／成交额门／f62-f184 资金门／252 日回撤闸门／55% 再平衡／14:45 盘中卡的**全部计算与摘要行**，
 //   旧键也不再读 _参数.json（参数文件同步清理）。取数、净值推算、相关矩阵、参照技术位等**纯读数**保留，但不参与动作。
 // 退出码：0 正常｜3 行情两源均失败（报告只能写「未能取到实时行情」，禁止给买卖动作）
@@ -579,13 +580,13 @@ const out = {
     : Math.min(eqBase * (trendOn ? 1 : damp), cap / 100);
   const eqTarget = eqTargetFrac === null ? null : +(eqTargetFrac * 100).toFixed(2);
 
-  // 复核日：自 recheckAnchor 起数交易日，每 checkEveryTradingDays 个复核一次；其余交易日只记录
+  // 复核日：v6.3（2026-12-01 用户指令）已取消闸门，every<=1 → 每交易日均可动；recheckAnchor 仅作计数起点
   const anchor = ST.recheckAnchor || null;
   const every = ST.checkEveryTradingDays ?? 20;
   const klEnough = !!(anchor && klRef.length && klRef[0].d <= anchor);
   const nSince = klEnough ? klRef.filter(x => x.d > anchor && (!today || x.d <= today)).length : null;
-  const isRecheckDay = nSince === null ? null : nSince % every === 0;
-  const nextInDays = nSince === null ? null : (nSince % every === 0 ? every : every - (nSince % every));
+  const isRecheckDay = nSince === null ? null : (every <= 1 ? true : nSince % every === 0);
+  const nextInDays = nSince === null ? null : (every <= 1 ? 0 : (nSince % every === 0 ? every : every - (nSince % every)));
 
   const wideShare = ST.wideShare ?? 0.6, techShare = ST.techShare ?? 0.4;
   const curPct = +(E / TOT * 100).toFixed(2);
@@ -601,7 +602,7 @@ const out = {
   const wideDevPp = +(wideCur / E * 100 - wideShare * 100).toFixed(1);
 
   // 结构等额换仓（v6.1，2026-11-30 专家裁决）：60/40 是设计约束，长期不对冲等于没有结构。
-  // 只在复核日、偏离 > structureBandPp 时做一笔**等额**换仓（不改总仓、不改 E*、C 类份额成熟 → F=0），
+  // v6.3（2026-12-01）：复核日闸门取消后，偏离 > structureBandPp 即做一笔**等额**换仓（不改总仓、不改 E*、C 类份额成熟 → F=0），
   // 单笔 ≤ min(偏离金额一半, structureMaxPerCheck)，买入腿须「开放申购」且未撞 5 日申购间隔。
   const sBand = ST.structureBandPp ?? 10;
   const sMax = ST.structureMaxPerCheck ?? 5000;
@@ -637,7 +638,7 @@ const out = {
     wideTargetYuan: wideTarget, techTargetYuan: techTarget, wideCurYuan: +wideCur.toFixed(0), techCurYuan: +techCur.toFixed(0), wideDevPp,
     structureAct: sPlan.act, structureAmt: sPlan.amt ?? 0, structureSellCode: sPlan.sellCode ?? null, structureSellName: sPlan.sellName ?? null,
     structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
-    recheckAnchor: anchor, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
+    recheckAnchor: anchor, recheckEvery: every, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
     note: head + tail
   };
 }
@@ -658,7 +659,7 @@ if (out.strategyTarget.eqTargetPct !== null) {
   const st = out.strategyTarget;
   L.push(`[结构] 目标 宽基 ${(st.wideTargetYuan / 1e4).toFixed(1)} 万／科技 ${(st.techTargetYuan / 1e4).toFixed(1)} 万；现 宽基 ${(st.wideCurYuan / 1e4).toFixed(1)} 万／科技 ${(st.techCurYuan / 1e4).toFixed(1)} 万｜宽基占权益 ${(60 + st.wideDevPp).toFixed(1)}% vs 目标 60%＝偏离 ${st.wideDevPp > 0 ? '+' : ''}${st.wideDevPp}pp｜${st.structureAct ? `**换仓：卖 ${st.structureSellName}（${st.structureSellCode}）→ 买 ${st.structureBuyName}（${st.structureBuyCode}）${st.structureAmt} 元（等额、总仓不变、F=0、不占缺口动作）**` : `不动作（${st.structureReason}）`}`);
 }
-L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日')}`);
+L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 只作方向参考，以 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}% vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}**｜corr≥0.80 归并＝${out.corr.corrGroups.length} 个敞口`);
 if (NAV_FULL) L.push(`  [--navfull] 净值补翻 ${navFullPages} 页（目标 ${NAV_PAGES} 页＝280 点）`);
 if (blocked.length) L.push(`[台账屏蔽（仅申购侧）] 申购间隔未满，本次不得再申购：${blocked.join('、')}`);
