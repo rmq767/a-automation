@@ -623,6 +623,23 @@ const out = {
     };
   })();
 
+  // ---------- v7.1（2026-12-02）：盘中层＝提前执行＋风险控制，不做方向预测 ----------
+  const IN = CFG.intraday || {};
+  const iBuf = IN.bufferPp ?? 1;
+  const eqLowPct = +(Elo / TOT * 100).toFixed(2);
+  const eqHighPct = +(Ehi / TOT * 100).toFixed(2);
+  const robustGapPp = gapPp === null ? null : +(gapPp > 0 ? (eqTarget - eqHighPct) : (eqTarget - eqLowPct)).toFixed(2);
+  const gatePp = Math.max(db + iBuf, IN.minGapPp ?? 10);
+  const buyGate = gapPp !== null && gapPp > 0 && robustGapPp > gatePp;
+  const sellGate = gapPp !== null && gapPp < 0 && robustGapPp < -gatePp;
+  const ciPass = !!(buyGate || sellGate);
+  const extremeRefs = [...new Set(Object.values(CFG.refOf))].map(c => refs[c]).filter(r => r && r.chg !== null && Math.abs(r.chg) > (IN.extremePct ?? 7)).map(r => r.name);
+  const intradayAct = !!(act && ciPass && (gapPp < 0 || extremeRefs.length === 0));
+  const robustE = gapPp === null ? null : (gapPp > 0 ? Ehi : Elo);
+  const robustNeed = (eqTarget === null || robustE === null) ? null : +((eqTarget / 100) * TOT - robustE).toFixed(0);
+  const intradaySingle = robustNeed === null ? null : Math.floor(Math.abs(robustNeed) * (ST.maxSingleTradeOfGap ?? 0.5) * (IN.sizeFactor ?? 0.5) / 100) * 100;
+  const intradayStructureAct = !!(sPlan.act && Math.abs(wideDevPp) > (IN.structureBandPp ?? 15));
+
   const head = pb === null
     ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
     : `PB 分位 ${pb}%${pbE !== null ? `（扩张窗口口径 ${pbE}%）` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? ` ⚠️ 两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pb !== null && pb < boldBelow ? '，PB<20% 底部区不打折' : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
@@ -636,6 +653,9 @@ const out = {
     trendRef: trendCode, trendMa: maN, trendOn, trendPrice: px, trendMaVal: maVal, trendOffFactor: damp,
     eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single,
     wideTargetYuan: wideTarget, techTargetYuan: techTarget, wideCurYuan: +wideCur.toFixed(0), techCurYuan: +techCur.toFixed(0), wideDevPp,
+    eqLowPct, eqHighPct, robustGapPp, ciPass, intradayAct, intradaySingle,
+    intradayBufferPp: iBuf, intradaySizeFactor: IN.sizeFactor ?? 0.5,
+    extremeRefs, intradayStructureAct, intradayStructureBandPp: IN.structureBandPp ?? 15,
     structureAct: sPlan.act, structureAmt: sPlan.amt ?? 0, structureSellCode: sPlan.sellCode ?? null, structureSellName: sPlan.sellName ?? null,
     structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
     recheckAnchor: anchor, recheckEvery: every, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
@@ -657,6 +677,7 @@ else L.push(`[估值] 未获取到（${evaOut.err}）→ 本日不产生动作�
 L.push(`[策略目标] ${out.strategyTarget.note}`);
 if (out.strategyTarget.eqTargetPct !== null) {
   const st = out.strategyTarget;
+  L.push(`[盘中门] E 区间 ${st.eqLowPct}%~${st.eqHighPct}%（±1σ 逐只相加，偏保守）｜保守差 ${st.robustGapPp}pp vs 门槛 max(${st.deadbandPp}+${st.intradayBufferPp}, ${CFG.intraday?.minGapPp ?? 10})pp｜${st.ciPass ? '**通过**' : '**未通过 → 等 20:45**'}${st.extremeRefs.length ? `｜⚠️ 极端波动（|涨跌|>${CFG.intraday?.extremePct ?? 7}%）：${st.extremeRefs.join('、')} → 不买入` : ''}${st.intradayAct ? ` → **可提前${st.gapPp > 0 ? '买入' : '卖出'} ≤${st.intradaySingle} 元（全额）**` : ''}｜结构：${st.intradayStructureAct ? `盘中可换仓（偏离≥${st.intradayStructureBandPp}pp，照抄 [结构]）` : '盘中不换仓（等 20:45）'}`);
   L.push(`[结构] 目标 宽基 ${(st.wideTargetYuan / 1e4).toFixed(1)} 万／科技 ${(st.techTargetYuan / 1e4).toFixed(1)} 万；现 宽基 ${(st.wideCurYuan / 1e4).toFixed(1)} 万／科技 ${(st.techCurYuan / 1e4).toFixed(1)} 万｜宽基占权益 ${(60 + st.wideDevPp).toFixed(1)}% vs 目标 60%＝偏离 ${st.wideDevPp > 0 ? '+' : ''}${st.wideDevPp}pp｜${st.structureAct ? `**换仓：卖 ${st.structureSellName}（${st.structureSellCode}）→ 买 ${st.structureBuyName}（${st.structureBuyCode}）${st.structureAmt} 元（等额、总仓不变、F=0、不占缺口动作）**` : `不动作（${st.structureReason}）`}`);
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
