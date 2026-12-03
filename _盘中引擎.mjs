@@ -13,8 +13,13 @@
 // 退出码：0 正常｜3 行情两源均失败（报告只能写「未能取到实时行情」，禁止给买卖动作）
 import https from 'node:https';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const DIR = 'D:/A股日报/';
+// v7.3（2026-12-03）路径参数化：环境变量 A_STOCK_DIR > 脚本所在目录 > 本地旧路径
+const DIR = process.env.A_STOCK_DIR
+  ? (process.env.A_STOCK_DIR.endsWith('/') ? process.env.A_STOCK_DIR : process.env.A_STOCK_DIR + '/')
+  : path.dirname(fileURLToPath(import.meta.url)) + '/';
 // v1.6：阈值/档位/上限/参照映射/兜底β 一律读 _参数.json（单一事实源），引擎内不再写死
 const CFG = JSON.parse(fs.readFileSync(DIR + '_参数.json', 'utf8'));
 const NO_BOARD = process.argv.slice(2).includes('--no-board');
