@@ -575,19 +575,24 @@ if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaR
     // 原因：本地序列已由 `_更新估值.mjs` 更新到 T-1，而 API 也返回 T-1 → 原 concat 会把同一天算两次（分母虚增）。
     const byDate = new Map(hist.map(x => [x.d, +x.pb]));
     if (fullDate) byDate.set(fullDate, +evaRaw.pb);
-    const dates = [...byDate.keys()].sort();
+    // v7.8.1：按**复盘日**截断，与 `_回测.mjs` 的 pbPctAt(d)（只取 x.d <= d）严格同口径。
+    // 若本地序列已更新到 T-1 而补做更早的 ASOF，或 API 日期晚于 ASOF，原「全序列」会把未来数据计入 → 前视。
+    const cutoff = ASOF || fullDate || null;
+    const dates = [...byDate.keys()].filter(d => !cutoff || d <= cutoff).sort();
     const arr = dates.map(d => byDate.get(d));
     if (arr.length >= 100) { const cur = arr[arr.length - 1]; evaOut.pbExpand = +(arr.filter(v => v < cur).length / arr.length * 100).toFixed(1); }
     evaOut.pbLocalDate = dates.length ? dates[dates.length - 1] : null;
     // 文件新鲜度只看**本地文件末点**（不会被 API 日期「撑新」，否则本地长期不更新也永远判在期）
     evaOut.pbFileDate = hist.length ? hist[hist.length - 1].d : null;
     evaOut.pbLocalN = arr.length;
+    // v7.8.1：补做时展示的 PB 必须与「截断后的分位」同源，否则报告里会出现「PB 1.3544 / 分位 28.3%」的错配
+    if (IS_BACKFILL && dates.length) evaOut.pbValAsOf = +byDate.get(dates[dates.length - 1]).toFixed(4);
     evaOut.pbLocalDupFixed = hist.length > 0 && hist[hist.length - 1].d === fullDate;
     // v7.7.2：PE 分位与「PB-PE 背离」「隐含 ROE 分位」也走**同一条本地序列**（§4 报告要求写背离，此前需手算）
     const peHist = (j.pe || []).filter(x => Number.isFinite(+x.pe));
     const byDatePe = new Map(peHist.map(x => [x.d, +x.pe]));
     if (fullDate) byDatePe.set(fullDate, +evaRaw.pe);
-    const arrPe = [...byDatePe.keys()].sort().map(d => byDatePe.get(d));
+    const arrPe = [...byDatePe.keys()].filter(d => !cutoff || d <= cutoff).sort().map(d => byDatePe.get(d));
     if (arrPe.length >= 100) { const c = arrPe[arrPe.length - 1]; evaOut.peLocal = +(arrPe.filter(v => v < c).length / arrPe.length * 100).toFixed(1); }
     // 隐含 ROE＝PB/PE（两序列同日对齐）；用于识别「PB 便宜但 ROE 崩」的价值陷阱
     const roeArr = dates.filter(d => byDatePe.has(d)).map(d => byDate.get(d) / byDatePe.get(d) * 100);
@@ -638,7 +643,8 @@ const out = {
   const pb = pbSrc === 'danjuan' ? pbApi : pbLocal;
   const pbE = pbApi;
   const pbSpread = (pbApi !== null && pbLocal !== null) ? +Math.abs(pbApi - pbLocal).toFixed(1) : null;
-  const valConflict = pbSpread !== null && pbSpread > (ST.valuationMaxSpreadPp ?? 8);
+  // 补做历史日时，API 仍是 T-1（晚于复盘日）→ 与截断后的本地分位不同日，差值不可比，不得触发跨源闸门
+  const valConflict = !IS_BACKFILL && pbSpread !== null && pbSpread > (ST.valuationMaxSpreadPp ?? 8);
   const eqBaseA = tierOfPct(pbApi), eqBaseB = tierOfPct(pbLocal);
   let eqBase = tierOfPct(pb);
   if (eqBaseA !== null && eqBaseB !== null && (valConflict || eqBaseA !== eqBaseB)) eqBase = Math.min(eqBaseA, eqBaseB);
@@ -685,9 +691,11 @@ const out = {
   const gapPp = eqTarget === null ? null : +(eqTarget - curPct).toFixed(2);
   const db = ST.deadbandPp ?? 5;
   const beyond = gapPp === null ? false : Math.abs(gapPp) > db;
-  const act = !!(beyond && isRecheckDay === true);
   const needYuan = eqTarget === null ? null : +((eqTarget / 100) * TOT - E).toFixed(0);
   const single = needYuan === null ? null : Math.floor(Math.abs(needYuan) * (ST.maxSingleTradeOfGap ?? 0.5) / 100) * 100;
+  // v7.8.1 边界：缺口只有几十元时 floor 会把单笔压成 0，摘要却仍写「买入 X 元（单笔 ≤0 元）」——判为不动作
+  const singleTooSmall = single !== null && single < 100;
+  const act = !!(beyond && isRecheckDay === true && !singleTooSmall);
   const wideCur = E - Tech, techCur = Tech;
   const wideTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * wideShare).toFixed(0);
   const techTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * techShare).toFixed(0);
@@ -700,6 +708,7 @@ const out = {
     ? ((wideTarget - wideCur) >= (techTarget - techCur) ? 'wide' : 'tech') : null;
   const buyPlan = (() => {
     if (!buyLeg) return null;
+    if (!single || single < 100) return { leg: buyLeg, legName: buyLeg === 'wide' ? '宽基' : '科技', firstCode: null, firstOk: false, firstBlocked: false, altCode: null, altOk: false, altBlocked: false, pickCode: null, pickName: null, pickOk: false, note: `缺口折算单笔 ${single} 元 < 100 → 本日不买` };
     const first = buyLeg === 'wide' ? '002987' : '011609';
     const alt = buyLeg === 'wide' ? '007045' : '007301';
     const okOf = c => !!(V[c] && /开放申购/.test(String(V[c].sgzt || '')));
@@ -713,6 +722,26 @@ const out = {
       pickOk: okOf(pick) && !blkOf(pick),
       note: !okOf(first) ? `${first} 非「开放申购」→ 顺延次选 ${alt}`
         : (blkOf(first) ? `${first} 申购 5 日间隔未满 → 顺延次选 ${alt}` : `按 §1.2 优先序买 ${first}`)
+    };
+  })();
+
+  // v7.8.1：缺口**卖出**腿同样必须显式给标——减仓比加仓更需要确定性（卖错标的＝多付年费/赎回费）。
+  // 规则 §1.2：卖出优先 宽基→007045（1.25%/年，且**不含 002987 定投标的**）；科技→025209（2.00%）→007301→011609。
+  const sellLeg = (gapPp !== null && gapPp < 0 && wideTarget !== null)
+    ? ((wideCur - wideTarget) >= (techCur - techTarget) ? 'wide' : 'tech') : null;
+  const sellPlan = (() => {
+    if (!sellLeg) return null;
+    if (!single || single < 100) return { leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技', sellCode: null, note: `缺口折算单笔 ${single} 元 < 100 → 本日不卖` };
+    const order = sellLeg === 'wide' ? ['007045'] : ['025209', '007301', '011609'];
+    const pick = order.find(c => V[c] && V[c].val > 0) || null;
+    if (!pick) return { leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技', sellCode: null, note: `§1.2 卖出顺位（${order.join('→')}）内无可卖标的 → 本日不卖` };
+    // 金额 = min(单笔上限, 该基金现值)；份数 = 金额 ÷ 推算净值（向下取整）
+    const amt = Math.min(single, Math.floor(V[pick].val / 100) * 100);
+    const shares = V[pick].est > 0 ? Math.floor(amt / V[pick].est) : null;
+    return {
+      leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技',
+      sellCode: pick, sellName: V[pick].name, amt, shares, est: V[pick].est,
+      note: `按 §1.2 卖出顺位卖 ${pick}；赎回不受 5 日间隔限制，但须「上一笔已回报确认」＋「S ≤ 成熟份额 M」（见 持仓成本表.md）＋单笔 ≤ 现值 40%`
     };
   })();
 
@@ -760,9 +789,10 @@ const out = {
     : `PB 分位 ${pb}%（主口径=${pbSrc === 'local' ? '本地序列·回测同源' : '蛋卷 API'}｜交叉校验 蛋卷 ${pbApi ?? '—'}%／本地 ${pbLocal ?? '—'}%${pbLocalStale ? '（本地文件超 21 日未更新→退回蛋卷）' : ''}）${valConflict ? ` ⚠️ 跨源差 ${pbSpread}pp>阈值 ${ST.valuationMaxSpreadPp ?? 8}pp → 取较低档` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? `｜两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pbBold !== null && pbBold < boldBelow ? `，两口径均<${boldBelow}% 底部区不打折` : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
   const tail = eqTarget === null ? '（趋势/估值数据不全，本次不出动作）'
     : (!beyond ? ` ≤ 死区 ${db}pp → **不动作**`
-      : (isRecheckDay === null ? ` ＞ 死区 ${db}pp，但复核日无法判断（日K不足）→ 只记录、不动作`
-        : (isRecheckDay === false ? ` ＞ 死区 ${db}pp，但**今天是第 ${nSince}/${every} 个交易日＝非复核日 → 只记录、不动作**（还需 ${nextInDays} 个交易日）`
-          : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${single} 元）**`)));
+      : (singleTooSmall ? ` ＞ 死区 ${db}pp，但缺口折算的单笔不足 100 元 → **不动作（金额过小）**`
+        : (isRecheckDay === null ? ` ＞ 死区 ${db}pp，但复核日无法判断（日K不足）→ 只记录、不动作`
+          : (isRecheckDay === false ? ` ＞ 死区 ${db}pp，但**今天是第 ${nSince}/${every} 个交易日＝非复核日 → 只记录、不动作**（还需 ${nextInDays} 个交易日）`
+            : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${single} 元）**`))));
   out.strategyTarget = {
     asof: ASOF, backfill: IS_BACKFILL,
     pbPct: pb, pbExpand: pbE, pbApi, pbLocal, pbSpreadPp: pbSpread, valuationSource: pbSrc, valuationConflict: valConflict,
@@ -771,14 +801,14 @@ const out = {
     roeNow: evaOut.roeNow ?? null, roePct: evaOut.roeLocal ?? null,
     tierThreshold: eqBase === null ? null : +(eqBase * 100).toFixed(0), eqBasePct: eqBase === null ? null : +(eqBase * 100).toFixed(0),
     trendRef: trendCode, trendMa: maN, trendOn, trendPrice: px, trendMaVal: maVal, trendOffFactor: damp,
-    eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single,
+    eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single, singleTooSmall,
     wideTargetYuan: wideTarget, techTargetYuan: techTarget, wideCurYuan: +wideCur.toFixed(0), techCurYuan: +techCur.toFixed(0), wideDevPp,
     eqLowPct, eqHighPct, robustGapPp, ciPass, intradayAct, intradaySingle,
     intradayBufferPp: iBuf, intradaySizeFactor: IN.sizeFactor ?? 0.5,
     extremeRefs, intradayStructureAct, intradayStructureBandPp: IN.structureBandPp ?? 15,
     structureAct: sPlan.act, structureAmt: sPlan.amt ?? 0, structureSellCode: sPlan.sellCode ?? null, structureSellName: sPlan.sellName ?? null,
     structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
-    buyPlan,
+    buyPlan, sellPlan,
     recheckAnchor: anchor, recheckEvery: every, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
     note: head + tail
   };
@@ -796,7 +826,7 @@ if (!INTRADAY_MODE() && !isCloseSnapshot) L.push('  ⚠️ 本次不是收盘快
 L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜科技上限＝权益 ${(out.techCap * 100).toFixed(0)}%、余量 ${out.techRoom} 元｜两市成交额 ${out.twoVolYi === null ? '未取到' : (out.twoVolYi / 1e4).toFixed(2) + ' 万亿＝' + out.twoVolYi + ' 亿'}（口径＝上证综指+深证综指、不含北交所；仅披露）｜⚠️ E 口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警`);
 if (evaOut.ok) {
   const st0 = out.strategyTarget || {};
-  L.push(`[估值] 沪深300 PB 分位：**决策口径 ${st0.pbPct}%**（${st0.valuationSource === 'local' ? '本地序列·与回测同源' : '蛋卷 API'}）｜交叉校验 蛋卷 ${st0.pbApi}%／本地 ${st0.pbLocal}%（本地序列至 ${st0.pbLocalDate ?? '—'}，${st0.pbLocalStale ? '⚠️ 已过期' : '在期'}）｜跨源差 ${st0.pbSpreadPp ?? '—'}pp｜PB ${evaOut.pbVal}、PE ${evaOut.peVal}`);
+  L.push(`[估值] 沪深300 PB 分位：**决策口径 ${st0.pbPct}%**（${st0.valuationSource === 'local' ? '本地序列·与回测同源' : '蛋卷 API'}）｜交叉校验 蛋卷 ${st0.pbApi}%／本地 ${st0.pbLocal}%（本地序列至 ${st0.pbLocalDate ?? '—'}，${st0.pbLocalStale ? '⚠️ 已过期' : '在期'}）｜${IS_BACKFILL ? '跨源差不适用（API 为 T-1、本地截断到复盘日）' : `跨源差 ${st0.pbSpreadPp ?? '—'}pp`}｜PB ${IS_BACKFILL ? `${evaOut.pbValAsOf ?? '—'}（复盘日序列末点）` : evaOut.pbVal}、PE ${IS_BACKFILL ? '—' : evaOut.peVal}`);
   if (st0.pePct !== null && st0.pePct !== undefined) L.push(`[背离] PE(TTM) 分位 ${st0.pePct}%（本地序列同口径）｜**背离度＝PE 分位−PB 分位＝${st0.pbPeDivergence > 0 ? '+' : ''}${st0.pbPeDivergence}pp**${st0.pbPeDivergence >= 30 ? ' ⚠️ 极端（PB 相对 PE 显著偏「便宜」）' : ''}｜隐含 ROE ${st0.roeNow}%（历史分位 ${st0.roePct}%）${st0.roePct !== null && st0.roePct <= 5 ? ' ⚠️ ROE 处历史底部 → PB 便宜可能来自盈利下滑，非资产打折' : ''}｜**仅提示，不改判据**`);
   if (st0.valuationConflict) L.push(`  ⚠️ 估值跨源差 ${st0.pbSpreadPp}pp > ${CFG.strategy?.valuationMaxSpreadPp ?? 8}pp → 已取**较低档**；报告必须并列两值并写明「跨源分歧」`);
 } else L.push(`[估值] 未获取到（${evaOut.err}）→ 本日不产生动作，报告须写明「估值缺失」并把补取列第一动作`);
@@ -807,7 +837,11 @@ if (out.strategyTarget.eqTargetPct !== null) {
   L.push(`[结构] 目标 宽基 ${(st.wideTargetYuan / 1e4).toFixed(1)} 万／科技 ${(st.techTargetYuan / 1e4).toFixed(1)} 万；现 宽基 ${(st.wideCurYuan / 1e4).toFixed(1)} 万／科技 ${(st.techCurYuan / 1e4).toFixed(1)} 万｜宽基占权益 ${(60 + st.wideDevPp).toFixed(1)}% vs 目标 60%＝偏离 ${st.wideDevPp > 0 ? '+' : ''}${st.wideDevPp}pp｜${st.structureAct ? `**换仓：卖 ${st.structureSellName}（${st.structureSellCode}）→ 买 ${st.structureBuyName}（${st.structureBuyCode}）${st.structureAmt} 元（等额、总仓不变、F=0、不占缺口动作）**` : `不动作（${st.structureReason}）`}`);
   if (st.buyPlan) {
     const bp = st.buyPlan;
-    L.push(`[买入腿] 缺口在**${bp.legName}**腿｜首选 ${bp.firstCode}（${bp.firstOk ? '开放申购' : '非开放申购'}${bp.firstBlocked ? '、**5 日申购间隔未满**' : ''}）→ **照此下单：${bp.pickName}（${bp.pickCode}）**${bp.pickOk ? '' : ' ⚠️ 首选与次选均不可申购 → 本日不买'}｜${bp.note}｜金额取 [策略目标] singleTrade，且 ≤ 该基金 cap40、≤ 可用现金`);
+    L.push(`[买入腿] ${st.actNow ? '**本日需执行**' : '本日不动作（差额未越死区，仅备查）'}｜缺口在**${bp.legName}**腿｜首选 ${bp.firstCode}（${bp.firstOk ? '开放申购' : '非开放申购'}${bp.firstBlocked ? '、**5 日申购间隔未满**' : ''}）→ **照此下单：${bp.pickName}（${bp.pickCode}）**${bp.pickOk ? '' : ' ⚠️ 首选与次选均不可申购 → 本日不买'}｜${bp.note}｜金额取 [策略目标] singleTrade，且 ≤ 该基金 cap40、≤ 可用现金`);
+  }
+  if (st.sellPlan) {
+    const sp = st.sellPlan;
+    L.push(`[卖出腿] ${st.actNow ? '**本日需执行**' : '本日不动作（差额未越死区，仅备查）'}｜超出在**${sp.legName}**腿｜${sp.sellCode ? `**照此赎回：${sp.sellName}（${sp.sellCode}）${sp.amt} 元 ≈ ${sp.shares} 份**（份额按估算净值，下单日以真实净值确认）` : '无可卖标的'}｜${sp.note}`);
   }
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
