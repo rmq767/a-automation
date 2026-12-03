@@ -7,8 +7,14 @@
 //   node _回测.mjs --grid          参数敏感性（只跑主策略）
 // 口径：日频；仓位 w∈[0,1] 表示权益占比；调仓成本 = 0.10% × |Δw|；年化用 242 交易日；无风险利率取 0。
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const HD = 'D:/A股日报/历史数据/';
+// v7.5 路径参数化：A_STOCK_DIR 环境变量 > 脚本所在目录（云端 clone 目录同样适用）
+const BASE = process.env.A_STOCK_DIR
+  ? (process.env.A_STOCK_DIR.endsWith('/') ? process.env.A_STOCK_DIR : process.env.A_STOCK_DIR + '/')
+  : path.dirname(fileURLToPath(import.meta.url)) + '/';
+const HD = BASE + '历史数据/';
 const RF = 0;             // 无风险利率
 const COST = 0.001;       // 单边换手成本
 const TD = 242;
