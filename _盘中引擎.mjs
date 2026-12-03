@@ -27,6 +27,9 @@ const CFG = JSON.parse(fs.readFileSync(DIR + '_参数.json', 'utf8'));
 const NO_BOARD = process.argv.slice(2).includes('--no-board');
 const NAV_FULL = process.argv.slice(2).includes('--navfull');
 const NAV_PAGES = NAV_FULL ? 14 : 3;
+// v7.8：`--asof YYYY-MM-DD` 指定复盘日（默认＝日K最新根）。用于 §0.2 缺口自愈「补做 P 日」：
+// 补做时运行日 T 的实时涨跌不能用来推算 P 日净值，否则 E 会变成「T 日估算值」而不是 P 日真实值。
+const ASOF_ARG = (() => { const i = process.argv.indexOf('--asof'); const v = i > -1 ? process.argv[i + 1] : null; return v && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null; })();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const INTRADAY_MODE = () => process.env.INTRADAY === '1';
 const T0 = Date.now();
@@ -213,6 +216,9 @@ const sect = {}; for (const x of (R.bkEm.d?.data?.diff || [])) sect[x.f12] = x;
 const boardOK = !!(R.bkEm.d?.data?.diff);
 
 const today = kl['1.510300'] ? kl['1.510300'].slice(-1)[0].d : null;
+// v7.8：复盘日＝--asof 指定值（补做历史日）或今日。today 仍是真实运行日，用于落库/日历/快照判定。
+const ASOF = ASOF_ARG || today;
+const IS_BACKFILL = !!(ASOF && today && ASOF !== today);
 const refPct = {};
 for (const s in kl) { refPct[s] = {}; for (let i = 1; i < kl[s].length; i++) refPct[s][kl[s][i].d] = (kl[s][i].c / kl[s][i - 1].c - 1) * 100; }
 
@@ -332,11 +338,16 @@ const V = {}; let E = 0, Tech = 0, Elo = 0, Ehi = 0;
 for (const h of holdings) {
   const f = funds[h.code]; if (!f.latest) { V[h.code] = { name: h.name, error: '净值未获取到' }; continue; }
   const emRef = '1.' + refOf[h.code], s = snap[emRef.split('.')[1]];
-  const base = +f.latest.DWJZ, chg = s && s.f3 != null ? +s.f3 : null;
+  const base = +f.latest.DWJZ;
+  // v7.8：参照涨跌按复盘日取——今日用实时 f3；补做历史日用该日已收盘的参照涨跌（refPct），
+  // 否则会拿运行日 T 的涨跌去推算 P 日净值，E 变成「T 日估算值」而非「P 日真实值」。
+  const chg = IS_BACKFILL
+    ? (refPct[emRef]?.[ASOF] != null ? +refPct[emRef][ASOF].toFixed(4) : null)
+    : (s && s.f3 != null ? +s.f3 : null);
   const r = reg[h.code], coef = (r.drift !== null && r.drift > 0.15) ? FB[h.code] : r;
   let est = base, lo = base, hi = base;
-  // 当日真实净值已发布（FSRQ = 复盘日）→ 不得再用 β 推算覆盖（§E-4：取到真实净值必须替换估算值）
-  const isReal = f.latest.FSRQ === today;
+  // 复盘日真实净值已发布（FSRQ = ASOF）→ 不得再用 β 推算覆盖（§E-4）
+  const isReal = f.latest.FSRQ === ASOF;
   if (chg !== null && !isReal) { const pred = coef.alpha + coef.beta * chg; est = base * (1 + pred / 100); lo = base * (1 + (pred - coef.sigma) / 100); hi = base * (1 + (pred + coef.sigma) / 100); }
   const val = h.shares * est; E += val; Elo += h.shares * lo; Ehi += h.shares * hi;
   if (TECH.includes(h.code)) Tech += val;
@@ -589,7 +600,7 @@ if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaR
 }
 
 const out = {
-  clock: { start: hhmmss(new Date(T0)), landed: hhmmss(), fetchSec: +((Date.now() - T0) / 1000).toFixed(1), todayKlineDate: today, snapshotTs: snap['510300']?.f124 ? new Date(snap['510300'].f124 * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : null },
+  clock: { start: hhmmss(new Date(T0)), landed: hhmmss(), fetchSec: +((Date.now() - T0) / 1000).toFixed(1), todayKlineDate: today, asof: ASOF, backfill: IS_BACKFILL, snapshotTs: snap['510300']?.f124 ? new Date(snap['510300'].f124 * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : null },
   source: src, boardOK, navOK,
   twoVolYi: twoVol ? +(twoVol / 1e8).toFixed(1) : null,
   idx: { sh: snap['000001'], szc: snap['399106'], hs300: snap['000300'], kc50: snap['000688'] },
@@ -638,9 +649,17 @@ const out = {
   const maN = ST.trendMa || 200;
   // 均线按 trendMa 现算（旧版写死 `maN===200 ? ma200 : null`，改参数会静默变成趋势关闭）
   const klRef = kl['1.' + trendCode] || [];
-  const maVal = refC['ma' + maN] ?? (klRef.length >= maN
-    ? +(klRef.slice(-maN).reduce((t, x) => t + x.c, 0) / maN).toFixed(4) : null);
-  const px = refC.price ?? null;
+  // v7.8：补做历史日时，趋势必须用「复盘日收盘 vs 截至复盘日的 MA」，不得用运行日的实时价/盘中根
+  let px, maVal;
+  if (IS_BACKFILL) {
+    const upto = klRef.filter(x => x.d <= ASOF);
+    px = upto.length ? upto[upto.length - 1].c : null;
+    maVal = upto.length >= maN ? +(upto.slice(-maN).reduce((t, x) => t + x.c, 0) / maN).toFixed(4) : null;
+  } else {
+    maVal = refC['ma' + maN] ?? (klRef.length >= maN
+      ? +(klRef.slice(-maN).reduce((t, x) => t + x.c, 0) / maN).toFixed(4) : null);
+    px = refC.price ?? null;
+  }
   const trendKnown = maVal !== null && px !== null;
   const trendOn = trendKnown ? px >= maVal : null;   // 文档口径＝收盘 ≥ MA200
   // v6.4（2026-12-03 审计裁决）：阈值 20→12；折扣判定取两口径中**较高**的分位（都低于阈值才不打折＝保守侧）
@@ -657,7 +676,7 @@ const out = {
   const anchor = ST.recheckAnchor || null;
   const every = ST.checkEveryTradingDays ?? 20;
   const klEnough = !!(anchor && klRef.length && klRef[0].d <= anchor);
-  const nSince = klEnough ? klRef.filter(x => x.d > anchor && (!today || x.d <= today)).length : null;
+  const nSince = klEnough ? klRef.filter(x => x.d > anchor && (!ASOF || x.d <= ASOF)).length : null;
   const isRecheckDay = nSince === null ? null : (every <= 1 ? true : nSince % every === 0);
   const nextInDays = nSince === null ? null : (every <= 1 ? 0 : (nSince % every === 0 ? every : every - (nSince % every)));
 
@@ -745,6 +764,7 @@ const out = {
         : (isRecheckDay === false ? ` ＞ 死区 ${db}pp，但**今天是第 ${nSince}/${every} 个交易日＝非复核日 → 只记录、不动作**（还需 ${nextInDays} 个交易日）`
           : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${single} 元）**`)));
   out.strategyTarget = {
+    asof: ASOF, backfill: IS_BACKFILL,
     pbPct: pb, pbExpand: pbE, pbApi, pbLocal, pbSpreadPp: pbSpread, valuationSource: pbSrc, valuationConflict: valConflict,
     pbLocalDate: evaOut.pbLocalDate ?? null, pbLocalStale,
     pePct: evaOut.peLocal ?? null, pbPeDivergence: (pb !== null && evaOut.peLocal != null) ? +(evaOut.peLocal - pb).toFixed(1) : null,

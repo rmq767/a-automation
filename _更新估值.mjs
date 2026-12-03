@@ -39,8 +39,16 @@ const fetchSeries = async (kind) => {
   return arr.map(x => ({ d: d8(x.ts), v: +x[kind] })).filter(x => x.d && Number.isFinite(x.v) && x.d <= today);
 };
 
-const pbApi = await fetchSeries('pb');
-const peApi = await fetchSeries('pe');
+let pbApi, peApi;
+try {
+  pbApi = await fetchSeries('pb');
+  peApi = await fetchSeries('pe');
+} catch (e) {
+  // 不允许静默、也不抛堆栈：明确告知原因并保持文件不变（退出码 1）
+  console.error(`✗ 拉取蛋卷估值序列失败：${e.message}`);
+  console.error(`  本地序列保持原样（末点 ${local.pb?.[local.pb.length - 1]?.d ?? '—'}）。下一步：检查 danjuanfunds.com 可达性后重跑；若本地末点距今 >21 天，引擎会自动退回蛋卷 API 口径并在摘要标「已过期」。`);
+  process.exit(1);
+}
 
 // 厂商重算校验：同日数值必须一致，否则说明历史被回改 → 拒绝写入（会破坏回测可复现性）
 const drift = [];

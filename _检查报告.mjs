@@ -8,7 +8,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const DIR = path.dirname(fileURLToPath(import.meta.url)) + path.sep;
+// v7.8：与引擎/回测/更新脚本统一支持 A_STOCK_DIR（云端 clone 目录），否则四者路径口径不一致
+const DIR = process.env.A_STOCK_DIR
+  ? (process.env.A_STOCK_DIR.endsWith('/') ? process.env.A_STOCK_DIR : process.env.A_STOCK_DIR + '/')
+  : path.dirname(fileURLToPath(import.meta.url)) + path.sep;
 const arg = process.argv[2];
 const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 const file = arg ? path.resolve(arg) : DIR + today + '.md';
