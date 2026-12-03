@@ -1,0 +1,279 @@
+#!/usr/bin/env node
+// _自检引擎.mjs —— 引擎/参数/口径的**回归断言集**（v7.9，2026-12-03）
+// 与 `_检查报告.mjs` 分工：那个查「报告文本」是否符合规则；本脚本查「引擎算得对不对」。
+// 用法：node _自检引擎.mjs            （约 30~60s，会真实跑一次引擎）
+//       node _自检引擎.mjs --quick    （跳过引擎实跑，只做静态检查）
+// 退出码：0 全 PASS｜1 有 FAIL
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const DIR = process.env.A_STOCK_DIR
+  ? (process.env.A_STOCK_DIR.endsWith('/') ? process.env.A_STOCK_DIR : process.env.A_STOCK_DIR + '/')
+  : path.dirname(fileURLToPath(import.meta.url)) + path.sep;
+const QUICK = process.argv.slice(2).includes('--quick');
+const res = [];
+const ok = (n, d = '') => res.push({ lv: 'PASS', n, d });
+const bad = (n, d = '') => res.push({ lv: 'FAIL', n, d });
+const warn = (n, d = '') => res.push({ lv: 'WARN', n, d });
+const close = (a, b, tol = 0.011) => Math.abs(a - b) <= tol;
+const rd = f => JSON.parse(fs.readFileSync(DIR + f, 'utf8'));
+// 自检会真实跑引擎并生成 .tmp_calc/.tmp_raw；若运行前不存在，结束时要清掉，保证「无残留」成立
+const HAD_TMP = [' .tmp_calc.json', '.tmp_raw.json'].map(f => fs.existsSync(DIR + f.trim()));
+
+// ---------- A. 语法 ----------
+const SCRIPTS = ['_盘中引擎.mjs', '_回测.mjs', '_检查报告.mjs', '_更新估值.mjs', '_自检引擎.mjs'];
+for (const f of SCRIPTS) {
+  if (!fs.existsSync(DIR + f)) { bad('语法 ' + f, '文件不存在'); continue; }
+  try { execFileSync(process.execPath, ['--check', DIR + f], { stdio: 'pipe' }); ok('语法 ' + f); }
+  catch (e) { bad('语法 ' + f, String(e.stderr || e.message).split('\n').slice(0, 3).join(' ')); }
+}
+// JSON 可解析
+for (const f of ['_参数.json', '历史数据/沪深300估值-蛋卷.json', '历史数据/交易日历.json', '历史数据/两市成交额.json']) {
+  try { rd(f); ok('JSON ' + f); } catch (e) { bad('JSON ' + f, e.message); }
+}
+
+// ---------- B. 参数键完整性 ----------
+const CFG = rd('_参数.json');
+const ST = CFG.strategy || {};
+const engineSrc = fs.readFileSync(DIR + '_盘中引擎.mjs', 'utf8');
+const used = new Set();
+for (const m of engineSrc.matchAll(/CFG\.([A-Za-z_]\w*)/g)) used.add(m[1]);
+for (const m of engineSrc.matchAll(/CFG\.strategy\?\.([A-Za-z_]\w*)/g)) used.add('strategy.' + m[1]);
+for (const m of engineSrc.matchAll(/\bST\.([A-Za-z_]\w*)/g)) used.add('strategy.' + m[1]);
+for (const m of engineSrc.matchAll(/\bIN\.([A-Za-z_]\w*)/g)) used.add('intraday.' + m[1]);
+const missing = [...used].filter(k => {
+  if (k.startsWith('intraday.')) return CFG.intraday?.[k.slice(9)] === undefined;
+  if (k.startsWith('strategy.')) return ST[k.slice(9)] === undefined;
+  return CFG[k] === undefined;
+});
+if (missing.length) bad('参数键完整', '引擎引用但参数缺失：' + missing.join(', '));
+else ok('参数键完整', `${used.size} 个引用键全部存在`);
+// 已废止键不得回到参数文件
+const RETIRED_KEYS = ['q2', 'drift', 'regimeB1', 'regimeB2', 'turnover', 'ladder', 'dca', 'swap', 'regime', 'switchChannel'];
+const back = RETIRED_KEYS.filter(k => CFG[k] !== undefined || ST[k] !== undefined);
+if (back.length) bad('无已废止参数键', back.join(', '));
+else ok('无已废止参数键');
+
+// ---------- C. 估值序列自身一致 ----------
+const DJF = rd('历史数据/沪深300估值-蛋卷.json');
+const pbS = DJF.pb.filter(x => Number.isFinite(+x.pb));
+const peS = DJF.pe.filter(x => Number.isFinite(+x.pe));
+if (pbS.length !== peS.length) warn('估值序列长度一致', `PB ${pbS.length} / PE ${peS.length}`);
+else ok('估值序列长度一致', `${pbS.length} 点`);
+const unsorted = pbS.some((x, i) => i > 0 && pbS[i - 1].d >= x.d);
+if (unsorted) bad('估值序列严格递增'); else ok('估值序列严格递增');
+const dupD = new Set(pbS.map(x => x.d)).size !== pbS.length;
+if (dupD) bad('估值序列无重复日期'); else ok('估值序列无重复日期');
+const asOf = pbS[pbS.length - 1].d;
+const daysOld = Math.round((new Date(new Date().toLocaleDateString('sv-SE')) - new Date(asOf)) / 864e5);
+if (daysOld > 21) bad('估值序列新鲜度', `末点 ${asOf}，已 ${daysOld} 天未更新（>21 天引擎会退回蛋卷 API 口径）`);
+else ok('估值序列新鲜度', `末点 ${asOf}（${daysOld} 天前）`);
+
+// 分位独立重算（与引擎/回测同公式）
+const pctAt = (arr, key, cut) => {
+  const a = arr.filter(x => !cut || x.d <= cut).map(x => x[key]);
+  if (a.length < 100) return null;
+  const cur = a[a.length - 1];
+  return +(a.filter(v => v < cur).length / a.length * 100).toFixed(1);
+};
+
+// ---------- D. 数据文件末点一致 ----------
+const CAL = rd('历史数据/交易日历.json');
+const TV = rd('历史数据/两市成交额.json').data;
+const calLast = CAL.dates[CAL.dates.length - 1];
+const tvLast = Object.keys(TV).sort().pop();
+if (calLast === tvLast) ok('日历/成交额末点一致', calLast);
+else warn('日历/成交额末点一致', `日历 ${calLast}／成交额 ${tvLast}（当日未收盘或未落库时可接受）`);
+// 缺口自愈基准可判
+const T = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const P = CAL.dates.filter(d => d < T).pop();
+if (!P) bad('缺口自愈基准', '交易日历无法算出上一交易日');
+else ok('缺口自愈基准', `T ${T} → P ${P}，P.md ${fs.existsSync(DIR + P + '.md') ? '存在' : '缺失（本次需补做）'}`);
+
+// ---------- E. 引擎实跑 + 不变量 ----------
+let calc = null;
+if (QUICK) { warn('引擎实跑', '--quick：跳过'); }
+else {
+  const t0 = Date.now();
+  let out = '', code = 0;
+  try {
+    out = execFileSync(process.execPath, [DIR + '_盘中引擎.mjs', '--no-board'], { encoding: 'utf8', timeout: 300000, cwd: DIR });
+  } catch (e) { code = e.status ?? -1; out = String(e.stdout || '') + String(e.stderr || ''); }
+  const secs = ((Date.now() - t0) / 1000).toFixed(1);
+  if (code === 0) ok('引擎实跑', `退出码 0，${secs}s`); else bad('引擎实跑', `退出码 ${code}｜${out.split('\n').slice(0, 3).join(' ')}`);
+  if (/FATAL/.test(out)) bad('引擎无 FATAL', out.split('\n').filter(l => /FATAL/.test(l)).join(' '));
+  else ok('引擎无 FATAL');
+  const junk = out.match(/(undefined|NaN|null%)/g);
+  if (junk) bad('引擎输出无脏值', `出现 ${[...new Set(junk)].join('/')}`); else ok('引擎输出无脏值');
+
+  try { calc = rd('.tmp_calc.json'); } catch (e) { bad('calc 落盘', e.message); }
+  if (calc) {
+    // E = Σ(份额×est)
+    const sumE = Object.values(calc.V).reduce((t, v) => t + (v.val || 0), 0);
+    if (close(sumE, calc.E, 0.5)) ok('E = Σ份额×净值', `${calc.E} vs 复算 ${sumE.toFixed(2)}`);
+    else bad('E = Σ份额×净值', `calc.E ${calc.E} ≠ 复算 ${sumE.toFixed(2)}`);
+
+    // Tech = 三只科技之和
+    const techSet = new Set(CFG.techCodes);
+    const sumT = Object.entries(calc.V).reduce((t, [c, v]) => t + (techSet.has(c) ? (v.val || 0) : 0), 0);
+    if (close(sumT, calc.Tech, 0.5)) ok('Tech = 三只科技之和'); else bad('Tech = 三只科技之和', `${calc.Tech} ≠ ${sumT.toFixed(2)}`);
+
+    // TOT = E + CASH
+    if (close(calc.TOT, calc.E + calc.CASH, 0.02)) ok('TOT = E + CASH'); else bad('TOT = E + CASH', `${calc.TOT} ≠ ${calc.E}+${calc.CASH}`);
+
+    const st = calc.strategyTarget || {};
+    // E* = 档位 × 趋势系数（含硬顶）
+    if (st.eqTargetPct !== null && st.eqTargetPct !== undefined) {
+      const tiers = ST.pbTiers;
+      const tier = (p) => (tiers.find(([hi]) => p < hi) || tiers[tiers.length - 1])[1];
+      const base = tier(st.pbPct);
+      const damp = st.trendOn ? 1 : (st.trendOffFactor);
+      const calcE = Math.min(base * damp, (ST.equityHardCapPct ?? 50) / 100) * 100;
+      if (close(calcE, st.eqTargetPct, 0.011)) ok('E* = 档位×趋势系数', `${st.eqTargetPct}%（档位 ${(base * 100).toFixed(0)}% × ${st.trendOn ? 1 : st.trendOffFactor}）`);
+      else bad('E* = 档位×趋势系数', `calc ${st.eqTargetPct}% ≠ 复算 ${calcE.toFixed(2)}%`);
+
+      // gapPp = E* − 实际
+      if (close(st.gapPp, st.eqTargetPct - st.curEqPct, 0.011)) ok('gapPp = E* − 实际');
+      else bad('gapPp = E* − 实际', `${st.gapPp} ≠ ${(st.eqTargetPct - st.curEqPct).toFixed(2)}`);
+
+      // 死区与动作
+      const beyond = Math.abs(st.gapPp) > (ST.deadbandPp ?? 5);
+      const expectAct = beyond && !st.singleTooSmall;
+      if (!!st.actNow === !!expectAct) ok('动作判定 = 越死区 ∧ 单笔≥100', `gap ${st.gapPp}pp｜单笔 ${st.singleTrade} 元｜act=${st.actNow}`);
+      else bad('动作判定 = 越死区 ∧ 单笔≥100', `act=${st.actNow}，按规则应为 ${expectAct}`);
+
+      // 单笔 = floor(|缺口|×50%/100)×100
+      const expSingle = Math.floor(Math.abs(st.needYuan) * (ST.maxSingleTradeOfGap ?? 0.5) / 100) * 100;
+      if (st.singleTrade === expSingle) ok('单笔 = floor(缺口×50%/100)×100', `${st.singleTrade} 元`);
+      else bad('单笔公式', `calc ${st.singleTrade} ≠ ${expSingle}`);
+    }
+
+    // 分位与独立重算一致
+    const pRe = pctAt(pbS, 'pb', st.asof || null);
+    if (pRe === null) warn('PB 分位独立复算', '序列不足 100 点');
+    else if (close(pRe, st.pbLocal, 0.15)) ok('PB 分位独立复算', `calc ${st.pbLocal}% vs 复算 ${pRe}%`);
+    else bad('PB 分位独立复算', `calc ${st.pbLocal}% ≠ 复算 ${pRe}%`);
+
+    // 决策口径取值规则
+    const expectSrc = (ST.valuationSource === 'danjuan' || st.pbLocalStale || st.pbLocal === null) ? 'danjuan' : 'local';
+    if (st.valuationSource === expectSrc) ok('决策口径取值规则', `valuationSource=${st.valuationSource}`);
+    else bad('决策口径取值规则', `calc ${st.valuationSource} ≠ 规则 ${expectSrc}`);
+
+    // 跨源闸门：跨档或超阈值必须取较低档
+    if (st.pbApi !== null && st.pbLocal !== null) {
+      const tiers = ST.pbTiers;
+      const tier = (p) => (tiers.find(([hi]) => p < hi) || tiers[tiers.length - 1])[1];
+      const cross = tier(st.pbApi) !== tier(st.pbLocal);
+      const over = Math.abs(st.pbApi - st.pbLocal) > (ST.valuationMaxSpreadPp ?? 8);
+      if ((cross || over) && !st.backfill) {
+        const expect = Math.min(tier(st.pbApi), tier(st.pbLocal)) * 100;
+        if (close(st.tierThreshold, expect, 0.5)) ok('跨源闸门取较低档', `蛋卷 ${st.pbApi}%/本地 ${st.pbLocal}% → ${st.tierThreshold}%`);
+        else bad('跨源闸门取较低档', `应为 ${expect}%，calc ${st.tierThreshold}%`);
+      } else ok('跨源闸门', `未触发（差 ${st.pbSpreadPp}pp，跨档=${cross}，补做=${!!st.backfill}）`);
+    }
+
+    // 背离与 ROE 自洽
+    if (st.pbPeDivergence != null) {
+      const exp = +(st.pePct - st.pbPct).toFixed(1);
+      if (close(st.pbPeDivergence, exp, 0.11)) ok('背离度 = PE 分位 − PB 分位', `${st.pbPeDivergence}pp`);
+      else bad('背离度公式', `calc ${st.pbPeDivergence} ≠ ${exp}`);
+    }
+    if (st.roeNow != null && st.roePct != null && (st.roePct < 0 || st.roePct > 100)) bad('ROE 分位合法', `${st.roePct}%`);
+
+    // 买入/卖出腿互斥
+    if (st.buyPlan && st.sellPlan) bad('买/卖腿互斥', '同时给出买入与卖出计划');
+    else ok('买/卖腿互斥', st.buyPlan ? '仅买入腿' : (st.sellPlan ? '仅卖出腿' : '均无（死区内）'));
+
+    // 结构换仓方向与偏离一致
+    if (st.structureAct) {
+      const expectSell = st.wideDevPp > 0 ? '007045' : '025209';
+      if (st.structureSellCode === expectSell) ok('结构换仓方向', `偏离 ${st.wideDevPp}pp → 卖 ${st.structureSellCode}`);
+      else bad('结构换仓方向', `偏离 ${st.wideDevPp}pp 应为 ${expectSell}，calc ${st.structureSellCode}`);
+      if (st.structureAmt <= (ST.structureMaxPerCheck ?? 5000)) ok('结构换仓单笔上限');
+      else bad('结构换仓单笔上限', `${st.structureAmt} > ${ST.structureMaxPerCheck}`);
+    }
+
+    // 权益硬顶（目标层）
+    if (st.eqTargetPct !== null && st.eqTargetPct > (ST.equityHardCapPct ?? 50) + 1e-9) bad('目标权益不超硬顶', `${st.eqTargetPct}% > ${ST.equityHardCapPct}%`);
+    else ok('目标权益不超硬顶', `${st.eqTargetPct}% ≤ ${ST.equityHardCapPct}%`);
+  }
+
+  // ---------- F. 补做模式（上一交易日） ----------
+  if (P && fs.existsSync(DIR + '_盘中引擎.mjs')) {
+    let out2 = '', c2 = 0;
+    try { out2 = execFileSync(process.execPath, [DIR + '_盘中引擎.mjs', '--no-board', '--asof', P], { encoding: 'utf8', timeout: 300000, cwd: DIR }); }
+    catch (e) { c2 = e.status ?? -1; out2 = String(e.stdout || '') + String(e.stderr || ''); }
+    if (c2 === 0) ok('补做模式运行', `--asof ${P} 退出码 0`);
+    else bad('补做模式运行', `退出码 ${c2}`);
+    try {
+      const c2j = rd('.tmp_calc.json');
+      const st2 = c2j.strategyTarget || {};
+      if (st2.asof === P && st2.backfill === true) ok('补做 asof 标记', `${st2.asof}`);
+      else bad('补做 asof 标记', `asof=${st2.asof} backfill=${st2.backfill}`);
+      // 全部真实净值时，E 必须等于 Σ份额×base
+      const allReal = Object.values(c2j.V).every(v => v.isReal);
+      if (allReal) {
+        const sumBase = Object.values(c2j.V).reduce((t, v) => t + v.shares * v.base, 0);
+        if (close(sumBase, c2j.E, 0.5)) ok('补做 E = Σ份额×复盘日真实净值', `${c2j.E}`);
+        else bad('补做 E 口径', `E ${c2j.E} ≠ Σ份额×base ${sumBase.toFixed(2)}`);
+      } else warn('补做 E 口径', '存在未发布净值的基金，无法断言');
+      // 补做分位应与截断重算一致
+      const p2 = pctAt(pbS, 'pb', P);
+      if (p2 !== null && close(p2, st2.pbLocal, 0.15)) ok('补做分位按复盘日截断', `${st2.pbLocal}% vs 复算 ${p2}%`);
+      else if (p2 !== null) bad('补做分位按复盘日截断', `calc ${st2.pbLocal}% ≠ 复算 ${p2}%`);
+    } catch (e) { bad('补做 calc 读取', e.message); }
+  }
+
+  // ---------- G. 检查器：对最新已交付报告 0 FAIL ----------
+  const reports = fs.readdirSync(DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
+  const lastRpt = reports[reports.length - 1];
+  if (lastRpt) {
+    let co = '', cc = 0;
+    try { co = execFileSync(process.execPath, [DIR + '_检查报告.mjs', DIR + lastRpt], { encoding: 'utf8' }); }
+    catch (e) { cc = e.status ?? -1; co = String(e.stdout || '') + String(e.stderr || ''); }
+    const fails = (co.match(/\[FAIL\]/g) || []).length;
+    if (fails === 0) ok('检查器对最近报告 0 FAIL', `${lastRpt}（退出码 ${cc}）`);
+    else bad('检查器对最近报告 0 FAIL', `${lastRpt} 有 ${fails} 个 FAIL`);
+  }
+}
+
+// ---------- H. 更新脚本幂等 ----------
+try {
+  const o1 = execFileSync(process.execPath, [DIR + '_更新估值.mjs', '--dry'], { encoding: 'utf8', timeout: 120000 });
+  if (/已是最新|新增 \d+ 个交易日/.test(o1)) ok('_更新估值 可运行', o1.trim().split('\n')[0].slice(0, 60));
+  else bad('_更新估值 可运行', o1.slice(0, 120));
+} catch (e) { bad('_更新估值 可运行', String(e.stderr || e.message).slice(0, 160)); }
+
+// ---------- I. 文档一致性 ----------
+const DOCS = ['自动化指令.md', '盘中操作指令.md', '持仓档案.md', '持仓成本表.md', '归档/规则变更史.md'];
+for (const f of DOCS) {
+  if (!fs.existsSync(DIR + f)) { bad('文档存在 ' + f); continue; }
+  const t = fs.readFileSync(DIR + f, 'utf8');
+  if (/\|\|/.test(t)) bad('表格完整 ' + f, '存在「||」断裂');
+  else ok('表格完整 ' + f);
+}
+// 规则文件不得再出现已废止的「决策输入＝pb_percentile」
+const rules = fs.readFileSync(DIR + '自动化指令.md', 'utf8');
+if (/pb_percentile[^。\n]{0,20}决策输入/.test(rules)) bad('规则未残留旧口径', '仍把 pb_percentile 写成决策输入');
+else ok('规则未残留旧口径');
+// 关键新键必须在规则中被引用
+for (const k of ['valuationSource', 'valuationMaxSpreadPp', '--asof']) {
+  if (rules.includes(k)) ok('规则引用 ' + k); else warn('规则引用 ' + k, '未在 自动化指令.md 中出现');
+}
+
+// ---------- J. 杂物 ----------
+const TMP_FILES = ['.tmp_calc.json', '.tmp_raw.json'];
+// 运行前不存在 → 清掉本次自检生成的（引擎产物不属于版本控制）
+TMP_FILES.forEach((f, i) => { if (!HAD_TMP[i] && fs.existsSync(DIR + f)) { try { fs.unlinkSync(DIR + f); } catch (e) { /* ignore */ } } });
+const tmp = fs.readdirSync(DIR).filter(f => f.startsWith('.tmp_'));
+if (tmp.length) warn('无 .tmp 残留', tmp.join(', ')); else ok('无 .tmp 残留');
+
+// ---------- 输出 ----------
+const fails = res.filter(r => r.lv === 'FAIL');
+console.log('\n══ 引擎回归自检 ' + new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) + ' ══\n');
+for (const r of res) console.log(`${r.lv === 'PASS' ? '✓' : r.lv === 'WARN' ? '△' : '✗'} [${r.lv}] ${r.n}${r.d ? '  — ' + r.d : ''}`);
+console.log('\n' + '─'.repeat(60));
+console.log(`${res.filter(r => r.lv === 'PASS').length} PASS｜${res.filter(r => r.lv === 'WARN').length} WARN｜${fails.length} FAIL`);
+process.exit(fails.length ? 1 : 0);
