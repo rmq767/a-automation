@@ -572,6 +572,19 @@ if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaR
     evaOut.pbFileDate = hist.length ? hist[hist.length - 1].d : null;
     evaOut.pbLocalN = arr.length;
     evaOut.pbLocalDupFixed = hist.length > 0 && hist[hist.length - 1].d === fullDate;
+    // v7.7.2：PE 分位与「PB-PE 背离」「隐含 ROE 分位」也走**同一条本地序列**（§4 报告要求写背离，此前需手算）
+    const peHist = (j.pe || []).filter(x => Number.isFinite(+x.pe));
+    const byDatePe = new Map(peHist.map(x => [x.d, +x.pe]));
+    if (fullDate) byDatePe.set(fullDate, +evaRaw.pe);
+    const arrPe = [...byDatePe.keys()].sort().map(d => byDatePe.get(d));
+    if (arrPe.length >= 100) { const c = arrPe[arrPe.length - 1]; evaOut.peLocal = +(arrPe.filter(v => v < c).length / arrPe.length * 100).toFixed(1); }
+    // 隐含 ROE＝PB/PE（两序列同日对齐）；用于识别「PB 便宜但 ROE 崩」的价值陷阱
+    const roeArr = dates.filter(d => byDatePe.has(d)).map(d => byDate.get(d) / byDatePe.get(d) * 100);
+    if (roeArr.length >= 100) {
+      const c = roeArr[roeArr.length - 1];
+      evaOut.roeNow = +c.toFixed(2);
+      evaOut.roeLocal = +(roeArr.filter(v => v < c).length / roeArr.length * 100).toFixed(1);
+    }
   } catch (e) { /* 历史文件缺失 → 只报蛋卷口径 */ }
 }
 
@@ -661,6 +674,29 @@ const out = {
   const techTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * techShare).toFixed(0);
   const wideDevPp = +(wideCur / E * 100 - wideShare * 100).toFixed(1);
 
+  // v7.7.2：缺口买入腿与「申购间隔屏蔽」显式输出——此前引擎只打 `blocked` 提示行，
+  // 缺口买入「买哪只、是否被 5 日间隔挡住」全靠报告层人脑套 §1.2 优先序，§0.7 承诺的「自动屏蔽」名不副实。
+  // 规则 §1.2／§1.5：宽基→002987（次选 007045）；科技→011609（次选 007301；025209 限制大额不买）。
+  const buyLeg = (gapPp !== null && gapPp > 0 && wideTarget !== null)
+    ? ((wideTarget - wideCur) >= (techTarget - techCur) ? 'wide' : 'tech') : null;
+  const buyPlan = (() => {
+    if (!buyLeg) return null;
+    const first = buyLeg === 'wide' ? '002987' : '011609';
+    const alt = buyLeg === 'wide' ? '007045' : '007301';
+    const okOf = c => !!(V[c] && /开放申购/.test(String(V[c].sgzt || '')));
+    const blkOf = c => blocked.some(x => String(x).startsWith(c));
+    const pick = (!okOf(first) || blkOf(first)) ? alt : first;
+    return {
+      leg: buyLeg, legName: buyLeg === 'wide' ? '宽基' : '科技',
+      firstCode: first, firstOk: okOf(first), firstBlocked: blkOf(first),
+      altCode: alt, altOk: okOf(alt), altBlocked: blkOf(alt),
+      pickCode: pick, pickName: V[pick]?.name ?? null,
+      pickOk: okOf(pick) && !blkOf(pick),
+      note: !okOf(first) ? `${first} 非「开放申购」→ 顺延次选 ${alt}`
+        : (blkOf(first) ? `${first} 申购 5 日间隔未满 → 顺延次选 ${alt}` : `按 §1.2 优先序买 ${first}`)
+    };
+  })();
+
   // 结构等额换仓（v6.1，2026-11-30 专家裁决）：60/40 是设计约束，长期不对冲等于没有结构。
   // v6.3（2026-12-01）：复核日闸门取消后，偏离 > structureBandPp 即做一笔**等额**换仓（不改总仓、不改 E*、C 类份额成熟 → F=0），
   // 单笔 ≤ min(偏离金额一半, structureMaxPerCheck)，买入腿须「开放申购」且未撞 5 日申购间隔。
@@ -711,6 +747,8 @@ const out = {
   out.strategyTarget = {
     pbPct: pb, pbExpand: pbE, pbApi, pbLocal, pbSpreadPp: pbSpread, valuationSource: pbSrc, valuationConflict: valConflict,
     pbLocalDate: evaOut.pbLocalDate ?? null, pbLocalStale,
+    pePct: evaOut.peLocal ?? null, pbPeDivergence: (pb !== null && evaOut.peLocal != null) ? +(evaOut.peLocal - pb).toFixed(1) : null,
+    roeNow: evaOut.roeNow ?? null, roePct: evaOut.roeLocal ?? null,
     tierThreshold: eqBase === null ? null : +(eqBase * 100).toFixed(0), eqBasePct: eqBase === null ? null : +(eqBase * 100).toFixed(0),
     trendRef: trendCode, trendMa: maN, trendOn, trendPrice: px, trendMaVal: maVal, trendOffFactor: damp,
     eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single,
@@ -720,6 +758,7 @@ const out = {
     extremeRefs, intradayStructureAct, intradayStructureBandPp: IN.structureBandPp ?? 15,
     structureAct: sPlan.act, structureAmt: sPlan.amt ?? 0, structureSellCode: sPlan.sellCode ?? null, structureSellName: sPlan.sellName ?? null,
     structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
+    buyPlan,
     recheckAnchor: anchor, recheckEvery: every, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
     note: head + tail
   };
@@ -737,7 +776,8 @@ if (!INTRADAY_MODE() && !isCloseSnapshot) L.push('  ⚠️ 本次不是收盘快
 L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜科技上限＝权益 ${(out.techCap * 100).toFixed(0)}%、余量 ${out.techRoom} 元｜两市成交额 ${out.twoVolYi === null ? '未取到' : (out.twoVolYi / 1e4).toFixed(2) + ' 万亿＝' + out.twoVolYi + ' 亿'}（口径＝上证综指+深证综指、不含北交所；仅披露）｜⚠️ E 口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警`);
 if (evaOut.ok) {
   const st0 = out.strategyTarget || {};
-  L.push(`[估值] 沪深300 PB 分位：**决策口径 ${st0.pbPct}%**（${st0.valuationSource === 'local' ? '本地序列·与回测同源' : '蛋卷 API'}）｜交叉校验 蛋卷 ${st0.pbApi}%／本地 ${st0.pbLocal}%（本地序列至 ${st0.pbLocalDate ?? '—'}，${st0.pbLocalStale ? '⚠️ 已过期' : '在期'}）｜跨源差 ${st0.pbSpreadPp ?? '—'}pp｜PB ${evaOut.pbVal}、PE 分位 ${(evaOut.pe * 100).toFixed(1)}%（PE ${evaOut.peVal}）｜数据 ${evaOut.date}（T-1）`);
+  L.push(`[估值] 沪深300 PB 分位：**决策口径 ${st0.pbPct}%**（${st0.valuationSource === 'local' ? '本地序列·与回测同源' : '蛋卷 API'}）｜交叉校验 蛋卷 ${st0.pbApi}%／本地 ${st0.pbLocal}%（本地序列至 ${st0.pbLocalDate ?? '—'}，${st0.pbLocalStale ? '⚠️ 已过期' : '在期'}）｜跨源差 ${st0.pbSpreadPp ?? '—'}pp｜PB ${evaOut.pbVal}、PE ${evaOut.peVal}`);
+  if (st0.pePct !== null && st0.pePct !== undefined) L.push(`[背离] PE(TTM) 分位 ${st0.pePct}%（本地序列同口径）｜**背离度＝PE 分位−PB 分位＝${st0.pbPeDivergence > 0 ? '+' : ''}${st0.pbPeDivergence}pp**${st0.pbPeDivergence >= 30 ? ' ⚠️ 极端（PB 相对 PE 显著偏「便宜」）' : ''}｜隐含 ROE ${st0.roeNow}%（历史分位 ${st0.roePct}%）${st0.roePct !== null && st0.roePct <= 5 ? ' ⚠️ ROE 处历史底部 → PB 便宜可能来自盈利下滑，非资产打折' : ''}｜**仅提示，不改判据**`);
   if (st0.valuationConflict) L.push(`  ⚠️ 估值跨源差 ${st0.pbSpreadPp}pp > ${CFG.strategy?.valuationMaxSpreadPp ?? 8}pp → 已取**较低档**；报告必须并列两值并写明「跨源分歧」`);
 } else L.push(`[估值] 未获取到（${evaOut.err}）→ 本日不产生动作，报告须写明「估值缺失」并把补取列第一动作`);
 L.push(`[策略目标] ${out.strategyTarget.note}`);
@@ -745,11 +785,22 @@ if (out.strategyTarget.eqTargetPct !== null) {
   const st = out.strategyTarget;
   L.push(`[盘中门] E 区间 ${st.eqLowPct}%~${st.eqHighPct}%（±1σ 逐只相加，偏保守）｜保守差 ${st.robustGapPp}pp vs 门槛 max(${st.deadbandPp}+${st.intradayBufferPp}, ${CFG.intraday?.minGapPp ?? 10})pp｜${st.ciPass ? '**通过**' : '**未通过 → 等 20:45**'}${st.extremeRefs.length ? `｜⚠️ 极端波动（|涨跌|>${CFG.intraday?.extremePct ?? 7}%）：${st.extremeRefs.join('、')} → 不买入` : ''}${st.intradayAct ? ` → **可提前${st.gapPp > 0 ? '买入' : '卖出'} ≤${st.intradaySingle} 元（全额）**` : ''}｜结构：${st.intradayStructureAct ? `盘中可换仓（偏离≥${st.intradayStructureBandPp}pp，照抄 [结构]）` : '盘中不换仓（等 20:45）'}`);
   L.push(`[结构] 目标 宽基 ${(st.wideTargetYuan / 1e4).toFixed(1)} 万／科技 ${(st.techTargetYuan / 1e4).toFixed(1)} 万；现 宽基 ${(st.wideCurYuan / 1e4).toFixed(1)} 万／科技 ${(st.techCurYuan / 1e4).toFixed(1)} 万｜宽基占权益 ${(60 + st.wideDevPp).toFixed(1)}% vs 目标 60%＝偏离 ${st.wideDevPp > 0 ? '+' : ''}${st.wideDevPp}pp｜${st.structureAct ? `**换仓：卖 ${st.structureSellName}（${st.structureSellCode}）→ 买 ${st.structureBuyName}（${st.structureBuyCode}）${st.structureAmt} 元（等额、总仓不变、F=0、不占缺口动作）**` : `不动作（${st.structureReason}）`}`);
+  if (st.buyPlan) {
+    const bp = st.buyPlan;
+    L.push(`[买入腿] 缺口在**${bp.legName}**腿｜首选 ${bp.firstCode}（${bp.firstOk ? '开放申购' : '非开放申购'}${bp.firstBlocked ? '、**5 日申购间隔未满**' : ''}）→ **照此下单：${bp.pickName}（${bp.pickCode}）**${bp.pickOk ? '' : ' ⚠️ 首选与次选均不可申购 → 本日不买'}｜${bp.note}｜金额取 [策略目标] singleTrade，且 ≤ 该基金 cap40、≤ 可用现金`);
+  }
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 只作方向参考，以 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}% vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}**｜corr≥0.80 归并＝${out.corr.corrGroups.length} 个敞口`);
 if (NAV_FULL) L.push(`  [--navfull] 净值补翻 ${navFullPages} 页（目标 ${NAV_PAGES} 页＝280 点）`);
 if (blocked.length) L.push(`[台账屏蔽（仅申购侧）] 申购间隔未满，本次不得再申购：${blocked.join('、')}`);
+// v7.7.2：兜底 β 的「有效期」——fallbackBetaAsOf 此前只写不读，跌破可信期仍会被静默用于覆盖新回归
+{
+  const asOf = CFG.fallbackBetaAsOf ? new Date(CFG.fallbackBetaAsOf) : null;
+  const age = asOf ? Math.round((new Date(today) - asOf) / 864e5) : null;
+  const usedNow = holdings.filter(h => V[h.code]?.usedFb).map(h => h.code);
+  if (age !== null && age > 60) L.push(`  ⚠️ 兜底 β 已 ${age} 天未更新（fallbackBetaAsOf ${CFG.fallbackBetaAsOf}）→ ${usedNow.length ? `本日 ${usedNow.join('、')} 正在使用（样本不足或 β 漂移>0.15）` : '本日未使用，但样本不足时会自动启用'}；请用「node _盘中引擎.mjs --navfull」取满 280 点后重估 _参数.fallbackBeta`);
+}
 if (redeemUnblocked.length) L.push(`[赎回不受间隔限制] 以下标的的旧「下一笔最早日期」只约束申购（前置＝上一笔回报已确认＋本笔份额 ≤ 台账核对值＋单笔 ≤ 现值 40%＋S ≤ 成熟额度 M）：${redeemUnblocked.join('、')}`);
 if (ndUnparsed.length) L.push(`  ⚠️ 台账**申购行**的「下一笔同标的最早日期」读不出日期（${ndUnparsed.join('、')}）→ 报告须人工核对 5 交易日间隔`);
 const stalePending = [...new Set(ledger.filter(l => isRedeem(l) && /待确认|待到账/.test(l.status) && today && (new Date(today) - new Date(l.date)) / 864e5 <= 3).map(l => l.code))];

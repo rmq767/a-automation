@@ -143,6 +143,12 @@ else {
       else if (st.valuationConflict && !/跨源|分歧/.test(raw)) bad('估值跨源分歧披露', `跨源差 ${st.pbSpreadPp}pp 超阈值，报告未写「跨源分歧」`);
       else ok('估值两口径并列', `决策 ${st.pbPct}%（${st.valuationSource}）｜蛋卷 ${st.pbApi}%／本地 ${st.pbLocal}%｜差 ${st.pbSpreadPp}pp${st.valuationConflict ? '｜⚠️跨源分歧' : ''}`);
     }
+    if (st && st.pbPeDivergence != null) {
+      // §4 第 2 章要求写「PB 分位＋PE 分位＋背离」；引擎已给同口径数值 → 报告须引用，否则手算易错
+      const dg = String(Math.abs(st.pbPeDivergence));
+      if (!flat.includes(dg)) warn('PB-PE 背离披露', `引擎背离度 ${st.pbPeDivergence}pp（PE ${st.pePct}%／PB ${st.pbPct}%），报告未出现该数值`);
+      else ok('PB-PE 背离披露', `背离 ${st.pbPeDivergence}pp｜隐含 ROE ${st.roeNow}%（分位 ${st.roePct}%）`);
+    }
     if (st && st.isRecheckDay === false) {
       const panel = lines.find(l => l.includes('【今日动作】')) || '';
       const saysNoAct = /无动作|不动作/.test(panel);
