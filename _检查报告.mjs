@@ -55,7 +55,7 @@ lines.forEach((ln, i) => {
   s = s.replace(/[（(]\s*\d{6}\s*[）)]/g, '（CODE）');   // 名称（代码）
   s = s.replace(/\|\s*\d{6}\s*(?=\|)/g, '|CODE|');      // 表格单列代码
   s = s.replace(/`\d{6}`/g, '`CODE`');                  // 反引号包裹（仅规则文件允许，报告仍会被下列正则捕获）
-  const m = (s.match(/(?<!\d)\d{6}(?!\d)/g) || []).filter(c => !REF_CODES.has(c));
+  const m = (s.match(/(?<![\d.])\d{6}(?![\d.])/g) || []).filter(c => !REF_CODES.has(c));
   if (m.length) bare.push(`L${i + 1}: ${m.join(',')}`);
 });
 if (bare.length === 0) ok('无裸 6 位代码');
@@ -92,21 +92,31 @@ if (hitRetired.length === 0) ok('未出现已废止判据');
 else warn('未出现已废止判据', `命中：${hitRetired.join('、')}（v6.0 已废止，若为「历史对照」请注明）`);
 
 // ---------- 7. 与引擎 .tmp_calc.json 的 E/TOT 一致性 ----------
+// 2026-12-03 审计修复：calc 会被后一次运行覆盖，拿它复核历史报告会恒误报（11-30／12-01／12-02 三份全 FAIL）。
+// 现先比对「引擎 todayKlineDate」与「报告文件名日期」，不同日 → 只 WARN 跳过，不判 FAIL。
 const calcPath = DIR + '.tmp_calc.json';
+const rptDate = (path.basename(file).match(/\d{4}-\d{2}-\d{2}/) || [])[0] || null;
+let calc = null, calcDate = null, sameDayCalc = false;
 if (fs.existsSync(calcPath)) {
   try {
-    const c = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
-    const need = [['E', c.E], ['TOT', c.TOT], ['Tech', c.Tech]];
-    // 2026-11-30 修洞：原比对 Math.round(v)（80474.58→80475）而报告写的是带两位小数的 80,474.58 → 恒误报；
-    // 现同时接受「整数四舍五入值」与「两位小数值」两种写法（去千分位后比对）。
-    const miss = need.filter(([, v]) => v != null
-      && !flat.includes(String(Math.round(v)))
-      && !flat.includes(Number(v).toFixed(2))
-      && !raw.includes(String(v)));
-    if (miss.length === 0) ok('E/TOT/Tech 与引擎一致', `E ${c.E}｜TOT ${c.TOT}｜Tech ${c.Tech}`);
-    else bad('E/TOT/Tech 与引擎一致', `报告未出现：${miss.map(([k, v]) => k + '=' + v).join('、')}（引擎 .tmp_calc.json，可能用了旧数或手算）`);
-  } catch (e) { warn('E/TOT/Tech 与引擎一致', '.tmp_calc.json 解析失败：' + e.message); }
-} else warn('E/TOT/Tech 与引擎一致', '无 .tmp_calc.json（已删除或未跑引擎）→ 跳过');
+    calc = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
+    calcDate = calc.clock?.todayKlineDate || null;
+    sameDayCalc = !!(rptDate && calcDate === rptDate);
+  } catch (e) { calc = null; }
+}
+if (!calc) warn('E/TOT/Tech 与引擎一致', '无 .tmp_calc.json（已删除或未跑引擎）→ 跳过');
+else if (!sameDayCalc) warn('E/TOT/Tech 与引擎一致', `calc 属 ${calcDate ?? '未知'} 日、报告属 ${rptDate ?? '未知'} 日 → 不同日不比对（当日交付时再查）`);
+else {
+  const need = [['E', calc.E], ['TOT', calc.TOT], ['Tech', calc.Tech]];
+  // 2026-11-30 修洞：原比对 Math.round(v)（80474.58→80475）而报告写的是带两位小数的 80,474.58 → 恒误报；
+  // 现同时接受「整数四舍五入值」与「两位小数值」两种写法（去千分位后比对）。
+  const miss = need.filter(([, v]) => v != null
+    && !flat.includes(String(Math.round(v)))
+    && !flat.includes(Number(v).toFixed(2))
+    && !raw.includes(String(v)));
+  if (miss.length === 0) ok('E/TOT/Tech 与引擎一致', `E ${calc.E}｜TOT ${calc.TOT}｜Tech ${calc.Tech}`);
+  else bad('E/TOT/Tech 与引擎一致', `报告未出现：${miss.map(([k, v]) => k + '=' + v).join('、')}（引擎 .tmp_calc.json，可能用了旧数或手算）`);
+}
 
 // ---------- 8. 操作卡赎回行的金额单元格不得为负 ----------
 const negRows = lines.filter(l => /^\s*\|/.test(l) && /赎回|卖出/.test(l) && /\|\s*[−—-]\s*[\d,]{3,}\s*\|/.test(l));
@@ -114,10 +124,11 @@ if (negRows.length) bad('减仓金额非负', `操作卡赎回行的金额单元
 else ok('减仓金额非负');
 
 // ---------- 9. 目标仓与引擎一致（v6.0 唯一决策段） ----------
-if (fs.existsSync(calcPath)) {
+if (!calc) warn('目标仓行', '无 .tmp_calc.json → 跳过');
+else if (!sameDayCalc) warn('目标仓行', `calc 属 ${calcDate ?? '未知'} 日、报告属 ${rptDate ?? '未知'} 日 → 不同日不比对`);
+else {
   try {
-    const c = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
-    const st = c.strategyTarget;
+    const st = calc.strategyTarget;
     if (!st) warn('目标仓行', '引擎未输出 strategyTarget（旧版引擎）');
     else if (st.eqTargetPct === null) ok('目标仓行', '估值缺失，引擎已降级（报告须写「本日不产生动作」）');
     else {
@@ -125,17 +136,23 @@ if (fs.existsSync(calcPath)) {
       if (need.some(v => flat.includes(v))) ok('目标仓行', `E* ${st.eqTargetPct}%｜实际 ${st.curEqPct}%｜差 ${st.gapPp}pp`);
       else bad('目标仓行', `报告未出现目标权益 ${st.eqTargetPct}%（引擎 strategyTarget）`);
     }
-    const st2 = c.strategyTarget;
-    if (st2 && st2.isRecheckDay === false) {
+    if (st && st.pbApi != null && st.pbLocal != null) {
+      // v7.7：估值必须并列两口径（决策口径＋蛋卷 API），跨源差超阈值须写「跨源分歧」
+      const both = flat.includes(String(st.pbApi)) && flat.includes(String(st.pbLocal));
+      if (!both) bad('估值两口径并列', `报告须同时出现 蛋卷 ${st.pbApi}% 与 本地 ${st.pbLocal}%（v7.7，不得只写一个）`);
+      else if (st.valuationConflict && !/跨源|分歧/.test(raw)) bad('估值跨源分歧披露', `跨源差 ${st.pbSpreadPp}pp 超阈值，报告未写「跨源分歧」`);
+      else ok('估值两口径并列', `决策 ${st.pbPct}%（${st.valuationSource}）｜蛋卷 ${st.pbApi}%／本地 ${st.pbLocal}%｜差 ${st.pbSpreadPp}pp${st.valuationConflict ? '｜⚠️跨源分歧' : ''}`);
+    }
+    if (st && st.isRecheckDay === false) {
       const panel = lines.find(l => l.includes('【今日动作】')) || '';
       const saysNoAct = /无动作|不动作/.test(panel);
       const hasAction = !saysNoAct && /买入|卖出|申购|赎回|换仓/.test(panel);
-      if (hasAction) bad('非复核日不得给动作', `引擎 isRecheckDay=false（第 ${st2.tradingDaysSinceCheck} 个交易日，还需 ${st2.nextCheckInDays} 日到复核日），但面板写了动作：${panel.slice(0, 60)}…`);
-      else ok('非复核日只记录', `第 ${st2.tradingDaysSinceCheck} 个交易日，还需 ${st2.nextCheckInDays} 个交易日到复核日`);
-    } else if (st2 && st2.isRecheckDay === true) ok('复核日', `锚 ${st2.recheckAnchor}，已过 ${st2.tradingDaysSinceCheck} 个交易日`);
+      if (hasAction) bad('非复核日不得给动作', `引擎 isRecheckDay=false（第 ${st.tradingDaysSinceCheck} 个交易日，还需 ${st.nextCheckInDays} 日到复核日），但面板写了动作：${panel.slice(0, 60)}…`);
+      else ok('非复核日只记录', `第 ${st.tradingDaysSinceCheck} 个交易日，还需 ${st.nextCheckInDays} 个交易日到复核日`);
+    } else if (st && st.isRecheckDay === true) ok('复核日', `锚 ${st.recheckAnchor}，已过 ${st.tradingDaysSinceCheck} 个交易日`);
     else warn('复核日门', '引擎未输出 isRecheckDay（旧引擎或日K不足）');
   } catch (e) { warn('目标仓行', '.tmp_calc.json 解析失败：' + e.message); }
-} else warn('目标仓行', '无 .tmp_calc.json → 跳过');
+}
 
 // ---------- 输出 ----------
 const fails = res.filter(r => r.lv === 'FAIL');

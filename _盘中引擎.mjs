@@ -8,6 +8,8 @@
 // v1.2（2026-11-04 审计落地）：① 新增 --navfull；② 新增相关矩阵输出（知识库 02 §7 自 2026-10-15 起的建议，纯本地计算零新增请求）。
 // v6.0（2026-11-30 数据重构）：引擎只保留**一套决策**＝`[策略目标]`（PB 分位定档 × 510300 趋势折扣，5pp 死区）。
 // v6.3（2026-12-01 用户指令）：复核日闸门取消（checkEveryTradingDays=1），每交易日按差额判定；20 日仅作模型纸面复议周期。
+// v7.6（2026-12-03 审计修复）：① 成交额/f62 收盘档改为「按快照时间判定」（快照日期=today 且 ≥14:57），不再只看 INTRADAY 环境变量；
+//   ② 新增历史数据/交易日历.json（每次运行由 510300 日K 补写），A0 缺口自愈改用它做基准。
 //   已删除 Q1~Q5／B1-B2／左侧阶梯／定投分档／缺口分批／成交额门／f62-f184 资金门／252 日回撤闸门／55% 再平衡／14:45 盘中卡的**全部计算与摘要行**，
 //   旧键也不再读 _参数.json（参数文件同步清理）。取数、净值推算、相关矩阵、参照技术位等**纯读数**保留，但不参与动作。
 // 退出码：0 正常｜3 行情两源均失败（报告只能写「未能取到实时行情」，禁止给买卖动作）
@@ -214,6 +216,30 @@ const today = kl['1.510300'] ? kl['1.510300'].slice(-1)[0].d : null;
 const refPct = {};
 for (const s in kl) { refPct[s] = {}; for (let i = 1; i < kl[s].length; i++) refPct[s][kl[s][i].d] = (kl[s][i].c / kl[s][i - 1].c - 1) * 100; }
 
+// ---------- 5b. 收盘快照判定 + 交易日历（2026-12-03 审计修复）----------
+// 原落库条件只看 INTRADAY 环境变量：任何「非盘中」的手动跑（如 13:56 补做）都会把半日成交额
+// 与盘中 f62 写成 close 档，污染历史（12-03 已发生）。改为按快照自身时间判定。
+const _ld = d => d.toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const _hm = d => d.toLocaleTimeString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }).slice(0, 5);
+const snapTs = snap['510300']?.f124 ? new Date(snap['510300'].f124 * 1000) : null;
+const isCloseSnapshot = !!today && (snapTs
+  ? (_ld(snapTs) === today && _hm(snapTs) >= '14:57')
+  : (_ld(new Date()) === today && _hm(new Date()) >= '15:05'));
+
+// 交易日历：每次运行用 510300 日K（280 根）补写，供 A0 缺口自愈判定「上一交易日」。
+// 不能用 两市成交额.json 当基准——该文件恰恰在「漏跑那天」不会更新，自愈会因此跳过缺口（12-02 已发生）。
+const CALF = DIR + '历史数据/交易日历.json';
+let calendar = [];
+try {
+  const klDates = (kl['1.510300'] || []).map(x => x.d).filter(Boolean);
+  let prev = [];
+  try { const j = JSON.parse(fs.readFileSync(CALF, 'utf8')); prev = Array.isArray(j.dates) ? j.dates : []; } catch (e) { /* 首次运行 */ }
+  calendar = [...new Set([...prev, ...klDates])].sort();
+  if (calendar.length !== prev.length || calendar[calendar.length - 1] !== prev[prev.length - 1]) {
+    fs.writeFileSync(CALF, JSON.stringify({ updated: hhmmss(), last: calendar[calendar.length - 1] ?? null, dates: calendar.slice(-900) }));
+  }
+} catch (e) { /* 写盘失败不影响主流程 */ }
+
 // ---------- 5c. f62 连续性台账（机器维护；方向候选池表降为展示）----------
 // 此前 Q4「连续 ≥3 日为正」靠人手抄一张 60KB 的 markdown 表 → 时点混用、漏记、乱序。
 // 现由引擎逐日写 f62_history.jsonl（intraday/close 两个 session），连续性只用 close 记录计算。
@@ -223,7 +249,8 @@ let f62Hist = [];
 try { f62Hist = fs.readFileSync(F62F, 'utf8').trim().split('\n').filter(Boolean).map(x => JSON.parse(x)); } catch (e) { /* 首次运行 */ }
 const dayBoards = {};
 for (const b of BK) { const x = sect[b[0]]; if (x && x.f62 !== undefined) dayBoards[b[0]] = { f62: x.f62, f184: x.f184, f3: x.f3 }; }
-if (today && Object.keys(dayBoards).length) {
+// 收盘档只在「快照确为收盘」时写入；盘中跑（INTRADAY=1）仍写 intraday 档
+if (today && (f62Session === 'intraday' || isCloseSnapshot) && Object.keys(dayBoards).length) {
   f62Hist = f62Hist.filter(r => !(r.d === today && r.session === f62Session));
   f62Hist.push({ d: today, session: f62Session, ts: hhmmss(), boards: dayBoards });
   f62Hist = f62Hist.sort((a, b) => a.d < b.d ? -1 : 1).slice(-80);
@@ -430,7 +457,7 @@ const twoVol = snap['000001'] && snap['399106'] ? (snap['000001'].f6 + snap['399
 const TVF = DIR + '历史数据/两市成交额.json';
 let tvHist = { data: {} };
 try { const j = JSON.parse(fs.readFileSync(TVF, 'utf8')); if (j && j.data) tvHist = j; } catch (e) { /* 首次运行或未落盘 */ }
-if (!INTRADAY_MODE() && today && twoVol) {
+if (!INTRADAY_MODE() && isCloseSnapshot && today && twoVol) {
   tvHist.data = tvHist.data || {};
   tvHist.data[today] = { sh: +(snap['000001']?.f6 / 1e12).toFixed(4), sz: +(snap['399106']?.f6 / 1e12).toFixed(4), tot: +(twoVol / 1e12).toFixed(4) };
   try { fs.writeFileSync(TVF, JSON.stringify(tvHist)); } catch (e) { /* 目录不存在则跳过，不影响主流程 */ }
@@ -525,13 +552,26 @@ if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaR
   const stale = prevTD ? (fullDate < prevTD) : ((new Date(today) - new Date(fullDate)) / 864e5 > 7);
   evaOut = { ok: !stale, stale, pb: pbPct, pe: pePct, peVal: evaRaw.pe, pbVal: evaRaw.pb, date: evaRaw.date, fullDate, pbExpand: null };
   if (stale) evaOut.err = `数据日期 ${fullDate} 早于 T-3`;
-  // 口径交叉校验：回测用「自 2016-11 起的扩张窗口分位」（`历史数据/沪深300估值-蛋卷.json`，周频），
-  // 蛋卷 pb_percentile 是「滚动 10 年日频」。两者定义不同，2026-11-30 实测 26.4% vs 27.7%（同档）。
-  // 引擎并列输出；若两者跨档，报告必须并列两值并取**较低**档位（保守），不得只挑一个。
+  // 口径交叉校验：本地周频序列（`历史数据/沪深300估值-蛋卷.json`，自 2016-11）自算分位，
+  // 与 `_回测.mjs` 的 pbPctAt **同一公式、同一序列**；蛋卷 API 的 pb_percentile 是厂商日频自算。
+  // v7.7（2026-12-03 复核）：实测两源历史 PB 基期不同（2016-2026 区间蛋卷中位 1.456／iFinD 1.372，
+  // 同一交易日可差 9%~14%），分位差可达 34pp；而 PB 分布极窄（本地序列 20%→40% 档线仅差 0.08 PB）。
+  // 因此决策主口径改本地序列，蛋卷 API 降为实时校验；跨源差 > valuationMaxSpreadPp 时取较低档。
   try {
     const j = JSON.parse(fs.readFileSync(DIR + '历史数据/沪深300估值-蛋卷.json', 'utf8'));
-    const arr = (j.pb || []).map(x => +x.pb).filter(Number.isFinite).concat([+evaRaw.pb]);
+    const hist = (j.pb || []).filter(x => Number.isFinite(+x.pb));
+    // v7.7.1（2026-12-03）：按**日期**合并，API 当日值覆盖同日、不重复计入。
+    // 原因：本地序列已由 `_更新估值.mjs` 更新到 T-1，而 API 也返回 T-1 → 原 concat 会把同一天算两次（分母虚增）。
+    const byDate = new Map(hist.map(x => [x.d, +x.pb]));
+    if (fullDate) byDate.set(fullDate, +evaRaw.pb);
+    const dates = [...byDate.keys()].sort();
+    const arr = dates.map(d => byDate.get(d));
     if (arr.length >= 100) { const cur = arr[arr.length - 1]; evaOut.pbExpand = +(arr.filter(v => v < cur).length / arr.length * 100).toFixed(1); }
+    evaOut.pbLocalDate = dates.length ? dates[dates.length - 1] : null;
+    // 文件新鲜度只看**本地文件末点**（不会被 API 日期「撑新」，否则本地长期不更新也永远判在期）
+    evaOut.pbFileDate = hist.length ? hist[hist.length - 1].d : null;
+    evaOut.pbLocalN = arr.length;
+    evaOut.pbLocalDupFixed = hist.length > 0 && hist[hist.length - 1].d === fullDate;
   } catch (e) { /* 历史文件缺失 → 只报蛋卷口径 */ }
 }
 
@@ -545,6 +585,7 @@ const out = {
   techCap: _TECH_CAP,
   techRoom: +(_TECH_CAP * E - Tech).toFixed(0),
   refs, sect, blocked, uncertain, corr, navFullPages, valuation: evaOut, f62,
+  calendar: calendar.slice(-8), isCloseSnapshot,
 
   trend: (R.trend.d?.data?.trends || []).length ? (() => { const t = R.trend.d.data.trends.map(s => s.split(',')); return { n: t.length, from: t[0][0], to: t[t.length - 1][0], tail: t.slice(-3).map(x => `${x[0].slice(11)} ${x[2]}`) }; })() : { error: '分时未获取到' },
   board: NO_BOARD ? 'skipped' : {
@@ -559,11 +600,24 @@ const out = {
   const ST = CFG.strategy || {};
   const tiers = ST.pbTiers || [[20, 0.50], [40, 0.45], [60, 0.35], [80, 0.25], [100, 0.15]];
   const tierOfPct = p => p === null ? null : (tiers.find(([hi]) => p < hi) || tiers[tiers.length - 1])[1];
-  const pb = evaOut.ok ? +(evaOut.pb * 100).toFixed(1) : null;
-  const pbE = evaOut.ok ? (evaOut.pbExpand ?? null) : null;
-  const eqBaseA = tierOfPct(pb), eqBaseB = tierOfPct(pbE);
-  // 两口径（蛋卷滚动10年 / 回测的扩张窗口）跨档时取**较低档**（保守），并在 note 里写明
-  const eqBase = (eqBaseA !== null && eqBaseB !== null) ? Math.min(eqBaseA, eqBaseB) : (eqBaseA ?? eqBaseB);
+  // v7.7（2026-12-03 口径复核）三条约束：
+  //   ① 决策主口径＝本地周频序列自算分位（与 _回测.mjs pbPctAt 同公式同序列）→ 实盘与回测严格同源；
+  //   ② 蛋卷 API pb_percentile 降为实时校验（厂商日频自算，历史 PB 基期与本地/iFinD 均不同）；
+  //   ③ 跨源差 > valuationMaxSpreadPp 或两口径跨档 → 取**较低档**（保守），并在报告并列两值。
+  const pbApi = evaOut.ok ? +(evaOut.pb * 100).toFixed(1) : null;              // 蛋卷厂商口径
+  const pbLocal = evaOut.ok ? (evaOut.pbExpand ?? null) : null;                // 本地序列口径（回测同源）
+  // 本地历史文件 21 个自然日未更新 → 视为过期，退回蛋卷口径（防止分位冻结）
+  // v7.7.1：用 pbFileDate（本地文件末点）判定，不用合并后的 pbLocalDate（否则 API 会把「在期」判假）
+  const pbFreshRef = evaOut.pbFileDate ?? evaOut.pbLocalDate ?? null;
+  const pbLocalStale = !!(evaOut.ok && pbFreshRef && ((new Date(today) - new Date(pbFreshRef)) / 864e5 > 21));
+  const pbSrc = (ST.valuationSource === 'danjuan' || pbLocal === null || pbLocalStale) ? 'danjuan' : 'local';
+  const pb = pbSrc === 'danjuan' ? pbApi : pbLocal;
+  const pbE = pbApi;
+  const pbSpread = (pbApi !== null && pbLocal !== null) ? +Math.abs(pbApi - pbLocal).toFixed(1) : null;
+  const valConflict = pbSpread !== null && pbSpread > (ST.valuationMaxSpreadPp ?? 8);
+  const eqBaseA = tierOfPct(pbApi), eqBaseB = tierOfPct(pbLocal);
+  let eqBase = tierOfPct(pb);
+  if (eqBaseA !== null && eqBaseB !== null && (valConflict || eqBaseA !== eqBaseB)) eqBase = Math.min(eqBaseA, eqBaseB);
   const caliberDiff = eqBaseA !== null && eqBaseB !== null && eqBaseA !== eqBaseB;
 
   const trendCode = ST.trendRef || '510300';
@@ -576,10 +630,11 @@ const out = {
   const px = refC.price ?? null;
   const trendKnown = maVal !== null && px !== null;
   const trendOn = trendKnown ? px >= maVal : null;   // 文档口径＝收盘 ≥ MA200
-  // v6.2（2026-12-01）：底部区（PB 分位 < trendBoldPbBelow）趋势不打折，其余维持 trendOffFactor
-  const boldBelow = ST.trendBoldPbBelow ?? 20;
+  // v6.4（2026-12-03 审计裁决）：阈值 20→12；折扣判定取两口径中**较高**的分位（都低于阈值才不打折＝保守侧）
+  const boldBelow = ST.trendBoldPbBelow ?? 12;
   const boldDamp = ST.trendOffFactorBold ?? 1.0;
-  const damp = (pb !== null && pb < boldBelow) ? boldDamp : (ST.trendOffFactor ?? 0.55);
+  const pbBold = (pbApi === null && pbLocal === null) ? null : (pbApi !== null && pbLocal !== null ? Math.max(pbApi, pbLocal) : (pbApi ?? pbLocal));
+  const damp = (pbBold !== null && pbBold < boldBelow) ? boldDamp : (ST.trendOffFactor ?? 0.55);
   const cap = ST.equityHardCapPct ?? 50;
   const eqTargetFrac = (eqBase === null || !trendKnown) ? null
     : Math.min(eqBase * (trendOn ? 1 : damp), cap / 100);
@@ -647,14 +702,16 @@ const out = {
 
   const head = pb === null
     ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
-    : `PB 分位 ${pb}%${pbE !== null ? `（扩张窗口口径 ${pbE}%）` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? ` ⚠️ 两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pb !== null && pb < boldBelow ? '，PB<20% 底部区不打折' : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
+    : `PB 分位 ${pb}%（主口径=${pbSrc === 'local' ? '本地序列·回测同源' : '蛋卷 API'}｜交叉校验 蛋卷 ${pbApi ?? '—'}%／本地 ${pbLocal ?? '—'}%${pbLocalStale ? '（本地文件超 21 日未更新→退回蛋卷）' : ''}）${valConflict ? ` ⚠️ 跨源差 ${pbSpread}pp>阈值 ${ST.valuationMaxSpreadPp ?? 8}pp → 取较低档` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? `｜两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pbBold !== null && pbBold < boldBelow ? `，两口径均<${boldBelow}% 底部区不打折` : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
   const tail = eqTarget === null ? '（趋势/估值数据不全，本次不出动作）'
     : (!beyond ? ` ≤ 死区 ${db}pp → **不动作**`
       : (isRecheckDay === null ? ` ＞ 死区 ${db}pp，但复核日无法判断（日K不足）→ 只记录、不动作`
         : (isRecheckDay === false ? ` ＞ 死区 ${db}pp，但**今天是第 ${nSince}/${every} 个交易日＝非复核日 → 只记录、不动作**（还需 ${nextInDays} 个交易日）`
           : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${single} 元）**`)));
   out.strategyTarget = {
-    pbPct: pb, pbExpand: pbE, tierThreshold: eqBase === null ? null : +(eqBase * 100).toFixed(0), eqBasePct: eqBase === null ? null : +(eqBase * 100).toFixed(0),
+    pbPct: pb, pbExpand: pbE, pbApi, pbLocal, pbSpreadPp: pbSpread, valuationSource: pbSrc, valuationConflict: valConflict,
+    pbLocalDate: evaOut.pbLocalDate ?? null, pbLocalStale,
+    tierThreshold: eqBase === null ? null : +(eqBase * 100).toFixed(0), eqBasePct: eqBase === null ? null : +(eqBase * 100).toFixed(0),
     trendRef: trendCode, trendMa: maN, trendOn, trendPrice: px, trendMaVal: maVal, trendOffFactor: damp,
     eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single,
     wideTargetYuan: wideTarget, techTargetYuan: techTarget, wideCurYuan: +wideCur.toFixed(0), techCurYuan: +techCur.toFixed(0), wideDevPp,
@@ -676,9 +733,13 @@ L.push(`[引擎] ${out.clock.start} 启动 → ${out.clock.landed} 落盘，取�
 if (src.quote.indexOf('腾讯') > -1) L.push('  ⚠️ 行情走腾讯备用源：量比已由腾讯日K自算（近似口径、标注来源）；两市成交额口径需标注「腾讯备用源，实时性未与东财交叉验证」');
 if (!boardOK) L.push('  ⚠️ 板块 f62 未获取到 → 只影响第 4 章展示（v6.0 资金流不入判据），报告写「板块资金流未获取到」即可');
 if (!navOK) L.push('  ⚠️ 有基金真实净值未取到 → 现值改用上一交易日真实净值并标注「基准净值滞后」，**本轮不出金额**，把补取列第一动作');
+if (!INTRADAY_MODE() && !isCloseSnapshot) L.push('  ⚠️ 本次不是收盘快照（快照 <14:57 或日期≠today）→ 两市成交额与 f62 收盘档**未落库**（防半日数据污染）；要补收盘数据请在 15:00 后重跑');
 L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜科技上限＝权益 ${(out.techCap * 100).toFixed(0)}%、余量 ${out.techRoom} 元｜两市成交额 ${out.twoVolYi === null ? '未取到' : (out.twoVolYi / 1e4).toFixed(2) + ' 万亿＝' + out.twoVolYi + ' 亿'}（口径＝上证综指+深证综指、不含北交所；仅披露）｜⚠️ E 口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警`);
-if (evaOut.ok) L.push(`[估值] 沪深300 PB 分位 ${(evaOut.pb * 100).toFixed(1)}%（PB ${evaOut.pbVal}）｜扩张窗口口径 ${evaOut.pbExpand === null ? '—' : evaOut.pbExpand + '%'}（与回测同源）｜PE 分位 ${(evaOut.pe * 100).toFixed(1)}%（PE ${evaOut.peVal}）｜数据 ${evaOut.date}（T-1，蛋卷）`);
-else L.push(`[估值] 未获取到（${evaOut.err}）→ 本日不产生动作，报告须写明「估值缺失」并把补取列第一动作`);
+if (evaOut.ok) {
+  const st0 = out.strategyTarget || {};
+  L.push(`[估值] 沪深300 PB 分位：**决策口径 ${st0.pbPct}%**（${st0.valuationSource === 'local' ? '本地序列·与回测同源' : '蛋卷 API'}）｜交叉校验 蛋卷 ${st0.pbApi}%／本地 ${st0.pbLocal}%（本地序列至 ${st0.pbLocalDate ?? '—'}，${st0.pbLocalStale ? '⚠️ 已过期' : '在期'}）｜跨源差 ${st0.pbSpreadPp ?? '—'}pp｜PB ${evaOut.pbVal}、PE 分位 ${(evaOut.pe * 100).toFixed(1)}%（PE ${evaOut.peVal}）｜数据 ${evaOut.date}（T-1）`);
+  if (st0.valuationConflict) L.push(`  ⚠️ 估值跨源差 ${st0.pbSpreadPp}pp > ${CFG.strategy?.valuationMaxSpreadPp ?? 8}pp → 已取**较低档**；报告必须并列两值并写明「跨源分歧」`);
+} else L.push(`[估值] 未获取到（${evaOut.err}）→ 本日不产生动作，报告须写明「估值缺失」并把补取列第一动作`);
 L.push(`[策略目标] ${out.strategyTarget.note}`);
 if (out.strategyTarget.eqTargetPct !== null) {
   const st = out.strategyTarget;

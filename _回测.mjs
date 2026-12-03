@@ -5,6 +5,7 @@
 //   node _回测.mjs                 全部策略 × 全样本 + 四段
 //   node _回测.mjs --split         训练段(2013-01~2019-12) vs 测试段(2020-01~2026-11)
 //   node _回测.mjs --grid          参数敏感性（只跑主策略）
+//   node _回测.mjs --bottom        底部区折扣阈值 × 现金收益网格（2026-12-03 新增，供 §7 12-28 复议）
 // 口径：日频；仓位 w∈[0,1] 表示权益占比；调仓成本 = 0.10% × |Δw|；年化用 242 交易日；无风险利率取 0。
 import fs from 'node:fs';
 import path from 'node:path';
@@ -166,36 +167,42 @@ function pearson(xs, ys) {
   for (let i = 0; i < n; i++) { const a = xs[i] - mx, b = ys[i] - my; sxy += a * b; sxx += a * a; syy += b * b; }
   return sxx > 0 && syy > 0 ? +(sxy / Math.sqrt(sxx * syy)).toFixed(3) : null;
 }
+// ---------------- 组合级工具（--live / --bottom 共用） ----------------
+const liveTier = p => p < 20 ? 0.50 : p < 40 ? 0.45 : p < 60 ? 0.35 : p < 80 ? 0.25 : 0.15;
+const p1Tier = p => p < 20 ? 1.00 : p < 40 ? 0.75 : p < 60 ? 0.50 : p < 80 ? 0.25 : 0;
+const wIdx = new Map(wide.map((b, i) => [b.d, i])), ma200 = sma(wide, 200);
+const days = tech.map(b => b.d);
+const rW = days.map(d => { const j = wIdx.get(d); return (j == null || j === 0) ? 0 : wide[j].c / wide[j - 1].c - 1; });
+const rT = days.map((b, i) => i === 0 ? 0 : tech[i].c / tech[i - 1].c - 1);
+// 2026-12-03 审计修复：新增 cashYield（现金收益，默认 0＝保持历史口径不变）、dampOf（按 PB 取趋势系数）、from（分段）
+function port(tierOf, label, o = {}) {
+  const { wideS = 0.6, techS = 0.4, recheck = 20, band = 0.05, single = 0.5, damp = 0.55, fixed = null, cashYield = 0, dampOf = null, from = 0, quiet = false } = o;
+  let nav = 1, peak = 1, mdd = 0, ww = 0, wt = 0, since = 999, trades = 0;
+  for (let i = from; i < days.length; i++) {
+    const cashW = 1 - ww - wt;
+    nav *= (1 + ww * rW[i] + wt * rT[i] + cashW * cashYield / TD);
+    peak = Math.max(peak, nav); mdd = Math.min(mdd, nav / peak - 1);
+    since++;
+    if (since < recheck) continue;
+    since = 0;
+    const p = pbPctAt(days[i]), j = wIdx.get(days[i]);
+    const eq = ww + wt;
+    const dmp = dampOf ? dampOf(p) : damp;
+    let tgt = fixed !== null ? fixed : (p === null ? null : tierOf(p) * ((j != null && ma200[j] != null && wide[j].c >= ma200[j]) ? 1 : dmp));
+    if (tgt === null) continue;
+    const gap = tgt - eq;
+    if (Math.abs(gap) * 100 <= band * 100) continue;
+    const step = Math.abs(gap) * single; if (step < 0.005) continue;
+    nav *= (1 - COST * step);
+    const nw = (eq + Math.sign(gap) * step);
+    ww = nw * wideS; wt = nw * techS; trades++;
+  }
+  const yrs = (days.length - 1 - from) / TD, cagr = Math.pow(nav, 1 / yrs) - 1;
+  const row = { cagr: +(cagr * 100).toFixed(2), mdd: +(mdd * 100).toFixed(1), calmar: +(cagr / Math.abs(mdd)).toFixed(2), sw: +(trades / yrs).toFixed(1) };
+  if (!quiet) console.log(`| ${label} | ${row.cagr} | ${row.mdd} | ${row.calmar} | ${row.sw} |`);
+  return row;
+}
 if (process.argv.includes('--live')) {
-  const liveTier = p => p < 20 ? 0.50 : p < 40 ? 0.45 : p < 60 ? 0.35 : p < 80 ? 0.25 : 0.15;
-  const p1Tier = p => p < 20 ? 1.00 : p < 40 ? 0.75 : p < 60 ? 0.50 : p < 80 ? 0.25 : 0;
-  const wIdx = new Map(wide.map((b, i) => [b.d, i])), ma200 = sma(wide, 200);
-  const days = tech.map(b => b.d);
-  const rW = days.map(d => { const j = wIdx.get(d); return (j == null || j === 0) ? 0 : wide[j].c / wide[j - 1].c - 1; });
-  const rT = days.map((b, i) => i === 0 ? 0 : tech[i].c / tech[i - 1].c - 1);
-  const port = (tierOf, label, o = {}) => {
-    const { wideS = 0.6, techS = 0.4, recheck = 20, band = 0.05, single = 0.5, damp = 0.55, fixed = null } = o;
-    let nav = 1, peak = 1, mdd = 0, ww = 0, wt = 0, since = 999, trades = 0;
-    for (let i = 0; i < days.length; i++) {
-      nav *= (1 + ww * rW[i] + wt * rT[i]);
-      peak = Math.max(peak, nav); mdd = Math.min(mdd, nav / peak - 1);
-      since++;
-      if (since < recheck) continue;
-      since = 0;
-      const p = pbPctAt(days[i]), j = wIdx.get(days[i]);
-      const eq = ww + wt;
-      let tgt = fixed !== null ? fixed : (p === null ? null : tierOf(p) * ((j != null && ma200[j] != null && wide[j].c >= ma200[j]) ? 1 : damp));
-      if (tgt === null) continue;
-      const gap = tgt - eq;
-      if (Math.abs(gap) * 100 <= band * 100) continue;
-      const step = Math.abs(gap) * single; if (step < 0.005) continue;
-      nav *= (1 - COST * step);
-      const nw = (eq + Math.sign(gap) * step);
-      ww = nw * wideS; wt = nw * techS; trades++;
-    }
-    const yrs = (days.length - 1) / TD, cagr = Math.pow(nav, 1 / yrs) - 1;
-    console.log(`| ${label} | ${(cagr * 100).toFixed(2)} | ${(mdd * 100).toFixed(1)} | ${(cagr / Math.abs(mdd)).toFixed(2)} | ${(trades / yrs).toFixed(1)} |`);
-  };
   console.log(`\n## 实盘模型组合回测（宽基60/科技40，${days[0]}→${days[days.length - 1]}）`);
   console.log('| 方案 | CAGR% | 最大回撤% | Calmar | 换手/年 |');
   console.log('|---|---|---|---|---|');
@@ -206,6 +213,34 @@ if (process.argv.includes('--live')) {
   port(liveTier, '实盘档位（每日复核+5pp）', { recheck: 1 });
   port(liveTier, '实盘档位 结构 70/30', { wideS: 0.7, techS: 0.3 });
   port(liveTier, '实盘档位 结构 80/20', { wideS: 0.8, techS: 0.2 });
+}
+
+// ---------------- 底部区折扣网格（2026-12-03 审计新增，供 §7 12-28 复议） ----------------
+// 背景：v6.2「PB<20% 时趋势不打折」使 E* 在 20% 线上从 24.75% 跳到 50%（25.25pp 断层），
+// 而该阈值本身没做过敏感性检验。这里把阈值/平滑/现金收益一起网格化，口径与实盘一致（5pp 死区、单笔≤缺口50%、成本0.1%）。
+if (process.argv.includes('--bottom')) {
+  const variants = [
+    ['现行 v6.4 PB<12 →×1.0', p => p === null ? 0.55 : (p < 12 ? 1 : 0.55)],
+    ['v6.2 旧值 PB<20 →×1.0', p => p === null ? 0.55 : (p < 20 ? 1 : 0.55)],
+    ['PB<18 →×1.0', p => p === null ? 0.55 : (p < 18 ? 1 : 0.55)],
+    ['PB<15 →×1.0', p => p === null ? 0.55 : (p < 15 ? 1 : 0.55)],
+    ['PB<10 →×1.0', p => p === null ? 0.55 : (p < 10 ? 1 : 0.55)],
+    ['取消（恒 ×0.55）', () => 0.55],
+    ['线性 PB15→25（1.0→0.55）', p => p === null ? 0.55 : (p >= 25 ? 0.55 : p <= 15 ? 1 : 1 - (p - 15) / 10 * 0.45)],
+  ];
+  for (const [rc, rcLabel] of [[20, '20 日复核'], [1, '每日复核']]) {
+    for (const cy of [0, 0.018]) {
+      console.log(`\n## 底部区折扣网格｜${rcLabel}｜现金收益 ${(cy * 100).toFixed(1)}%｜${days[0]}→${days[days.length - 1]}`);
+      console.log('| 底部区规则 | CAGR% | 最大回撤% | Calmar | 换手/年 |');
+      console.log('|---|---|---|---|---|');
+      for (const [k, f] of variants) port(liveTier, k, { recheck: rc, cashYield: cy, dampOf: f });
+    }
+  }
+  const from23 = days.findIndex(d => d >= '2023-01-01');
+  console.log(`\n## 样本外 ${days[from23]} 起｜每日复核｜现金 1.8%`);
+  console.log('| 底部区规则 | CAGR% | 最大回撤% | Calmar | 换手/年 |');
+  console.log('|---|---|---|---|---|');
+  for (const [k, f] of variants) port(liveTier, k, { recheck: 1, cashYield: 0.018, dampOf: f, from: from23 });
 }
 
 // ---------------- PB 分位 vs 未来 12 个月收益（文档 §一.2 的出处）----------------
