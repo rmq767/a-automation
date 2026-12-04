@@ -200,7 +200,28 @@ else {
     else ok('目标权益不超硬顶', `${st.eqTargetPct}% ≤ ${ST.equityHardCapPct}%`);
   }
 
-  // ---------- F. 补做模式（上一交易日） ----------
+  // ---------- F. 检查器：对最新已交付报告 0 FAIL（只配对「同日报告 + 同日 calc」） ----------
+  // 顺序要求：必须放在 G 补做（--asof）之前。补做会用历史日 calc 覆盖 .tmp_calc.json，
+  // 之后若再拿它核对最近报告，就会把「回填日 calc vs 最近报告」误判为 FAIL（2026-12-03 假阳性）。
+  // 这里按 calc 的复盘日（strategyTarget.asof）与报告文件名日期配对；不同日 → WARN 跳过，不判 FAIL。
+  const reports = fs.readdirSync(DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
+  const lastRpt = reports[reports.length - 1];
+  if (lastRpt) {
+    const rptDate = lastRpt.replace(/\.md$/, '');
+    const calcAsOf = calc ? (calc.strategyTarget?.asof || calc.clock?.asof || calc.clock?.todayKlineDate || null) : null;
+    if (!calc) warn('检查器对最近报告 0 FAIL', `无 .tmp_calc.json（${rptDate} 无同日 calc）→ 跳过`);
+    else if (calcAsOf !== rptDate) warn('检查器对最近报告 0 FAIL', `calc 属 ${calcAsOf ?? '未知'} 日、报告属 ${rptDate} 日 → 不同日不比对`);
+    else {
+      let co = '', cc = 0;
+      try { co = execFileSync(process.execPath, [DIR + '_检查报告.mjs', DIR + lastRpt], { encoding: 'utf8' }); }
+      catch (e) { cc = e.status ?? -1; co = String(e.stdout || '') + String(e.stderr || ''); }
+      const fails = (co.match(/\[FAIL\]/g) || []).length;
+      if (fails === 0) ok('检查器对最近报告 0 FAIL', `${lastRpt}（退出码 ${cc}）`);
+      else bad('检查器对最近报告 0 FAIL', `${lastRpt} 有 ${fails} 个 FAIL`);
+    }
+  }
+
+  // ---------- G. 补做模式（上一交易日） ----------
   if (P && fs.existsSync(DIR + '_盘中引擎.mjs')) {
     let out2 = '', c2 = 0;
     try { out2 = execFileSync(process.execPath, [DIR + '_盘中引擎.mjs', '--no-board', '--asof', P], { encoding: 'utf8', timeout: 300000, cwd: DIR }); }
@@ -224,18 +245,6 @@ else {
       if (p2 !== null && close(p2, st2.pbLocal, 0.15)) ok('补做分位按复盘日截断', `${st2.pbLocal}% vs 复算 ${p2}%`);
       else if (p2 !== null) bad('补做分位按复盘日截断', `calc ${st2.pbLocal}% ≠ 复算 ${p2}%`);
     } catch (e) { bad('补做 calc 读取', e.message); }
-  }
-
-  // ---------- G. 检查器：对最新已交付报告 0 FAIL ----------
-  const reports = fs.readdirSync(DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
-  const lastRpt = reports[reports.length - 1];
-  if (lastRpt) {
-    let co = '', cc = 0;
-    try { co = execFileSync(process.execPath, [DIR + '_检查报告.mjs', DIR + lastRpt], { encoding: 'utf8' }); }
-    catch (e) { cc = e.status ?? -1; co = String(e.stdout || '') + String(e.stderr || ''); }
-    const fails = (co.match(/\[FAIL\]/g) || []).length;
-    if (fails === 0) ok('检查器对最近报告 0 FAIL', `${lastRpt}（退出码 ${cc}）`);
-    else bad('检查器对最近报告 0 FAIL', `${lastRpt} 有 ${fails} 个 FAIL`);
   }
 }
 
