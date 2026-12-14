@@ -338,7 +338,10 @@ const V = {}; let E = 0, Tech = 0, Elo = 0, Ehi = 0;
 for (const h of holdings) {
   const f = funds[h.code]; if (!f.latest) { V[h.code] = { name: h.name, error: '净值未获取到' }; continue; }
   const emRef = '1.' + refOf[h.code], s = snap[emRef.split('.')[1]];
-  const base = +f.latest.DWJZ;
+  // v7.8.2：补做历史日时，基准净值必须取「复盘日已发布的真实净值」（seq 中 ≤ ASOF 的最后一条），
+  // 不能拿运行日最新净值反推——否则 P 日净值已发布时也被 β 推算覆盖，E 变成估算值。
+  const navRow = IS_BACKFILL ? (f.seq.filter(x => x.FSRQ <= ASOF).pop() || f.latest) : f.latest;
+  const base = +navRow.DWJZ;
   // v7.8：参照涨跌按复盘日取——今日用实时 f3；补做历史日用该日已收盘的参照涨跌（refPct），
   // 否则会拿运行日 T 的涨跌去推算 P 日净值，E 变成「T 日估算值」而非「P 日真实值」。
   const chg = IS_BACKFILL
@@ -347,19 +350,19 @@ for (const h of holdings) {
   const r = reg[h.code], coef = (r.drift !== null && r.drift > 0.15) ? FB[h.code] : r;
   let est = base, lo = base, hi = base;
   // 复盘日真实净值已发布（FSRQ = ASOF）→ 不得再用 β 推算覆盖（§E-4）
-  const isReal = f.latest.FSRQ === ASOF;
+  const isReal = navRow.FSRQ === ASOF;
   if (chg !== null && !isReal) { const pred = coef.alpha + coef.beta * chg; est = base * (1 + pred / 100); lo = base * (1 + (pred - coef.sigma) / 100); hi = base * (1 + (pred + coef.sigma) / 100); }
   const val = h.shares * est; E += val; Elo += h.shares * lo; Ehi += h.shares * hi;
   if (TECH.includes(h.code)) Tech += val;
   const perShareYuan = est;
   V[h.code] = {
-    name: h.name, shares: h.shares, fsrq: f.latest.FSRQ, base, ref: refOf[h.code], refName: s ? s.f14 : null, refChg: chg,
+    name: h.name, shares: h.shares, fsrq: navRow.FSRQ, base, ref: refOf[h.code], refName: s ? s.f14 : null, refChg: chg,
     beta: +coef.beta.toFixed(3), sigma: +coef.sigma.toFixed(3), corr: +coef.corr.toFixed(3), usedFb: r.usedFb, drift: r.drift, coefWarn: r.drift !== null && r.drift > 0.15,
     // v5.5.1：α 与 t 值单列（§1.4f α 闸门；α 单位＝日涨跌 %，年化≈α×242）
     alpha: r.alpha !== undefined ? +r.alpha.toFixed(4) : null, tAlpha: r.tAlpha ?? null,
     est: +est.toFixed(4), lo: +lo.toFixed(4), hi: +hi.toFixed(4), val: +val.toFixed(2), cap40: +(val * (CFG.strategy?.singleFundCapOfVal ?? 0.4)).toFixed(0),
     isReal,
-    sgzt: f.latest.SGZT, shzt: f.latest.SHZT, navPts: f.n, pageFails: f.pageFails,
+    sgzt: navRow.SGZT, shzt: navRow.SHZT, navPts: f.n, pageFails: f.pageFails,
     // 份额换算：报告里除金额外还要给「约多少份」（销售平台常按份受理）
     sharesFor10k: +(10000 / perShareYuan).toFixed(0)
   };
