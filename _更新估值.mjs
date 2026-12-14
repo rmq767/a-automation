@@ -15,6 +15,10 @@ const DIR = process.env.A_STOCK_DIR
 const F = DIR + '历史数据/沪深300估值-蛋卷.json';
 const DRY = process.argv.slice(2).includes('--dry');
 const H = { Referer: 'https://danjuanfunds.com/', 'User-Agent': 'Mozilla/5.0' };
+// 日期下限：蛋卷 pb_history/pe_history 的 2016 早期日期会**随查询日滚动**（如 12-08 查得 2016-12-08/13、
+// 12-09 查得 2016-12-09/14），数值也随之后移 → 属幽灵点，不得并入本地序列（会污染历史分位）。
+// 厂商点一律只接受 ≥ 2025-01-01；本地已有的 2016 起真实历史点由合并逻辑原样保留。
+const MIN_D = '2025-01-01';
 
 const get = url => new Promise((res, rej) => {
   const req = https.get(url, { headers: H }, r => {
@@ -36,7 +40,10 @@ const fetchSeries = async (kind) => {
   const j = await get(`https://danjuanfunds.com/djapi/index_eva/${kind}_history/SH000300?day=all`);
   const arr = j?.data?.[`index_eva_${kind}_growths`];
   if (!Array.isArray(arr) || !arr.length) throw new Error(`${kind} 序列为空：` + JSON.stringify(j).slice(0, 200));
-  return arr.map(x => ({ d: d8(x.ts), v: +x[kind] })).filter(x => x.d && Number.isFinite(x.v) && x.d <= today);
+  const all = arr.map(x => ({ d: d8(x.ts), v: +x[kind] })).filter(x => x.d && Number.isFinite(x.v) && x.d <= today);
+  const ghost = all.filter(x => x.d < MIN_D).map(x => x.d);
+  if (ghost.length) console.log(`  跳过 ${kind.toUpperCase()} 早于 ${MIN_D} 的厂商点 ${ghost.length} 个（首几个 ${ghost.slice(0, 4).join('、')}…，含随查询日滚动的幽灵点；拒绝写入）`);
+  return all.filter(x => x.d >= MIN_D);
 };
 
 let pbApi, peApi;
@@ -89,11 +96,11 @@ if (DRY) { console.log('--dry：未写入'); process.exit(0); }
 local.pb = mpb.arr;
 local.pe = mpe.arr;
 local.meta = Object.assign({}, local.meta, {
-  说明: '蛋卷 index_eva 全序列（周频，2016-11 起）；pb_percentile 由序列本地计算，非官方口径',
+  说明: `蛋卷 index_eva 全序列（周频，2016-11 起）；pb_percentile 由序列本地计算，非官方口径；厂商点只接收 ≥${MIN_D}（2016 早期日期随查询日滚动，属幽灵点，已剔除）`,
   n: mpb.arr.length,
   last: mpb.arr[mpb.arr.length - 1].d,
   updated: today,
-  维护: '由 `_更新估值.mjs` 拉取并合并（同日以接口覆盖、本地独有早期点保留）；v7.7 起为决策主口径',
+  维护: `由 \`_更新估值.mjs\` 拉取并合并（同日以接口覆盖、本地独有早期点保留、厂商点日期下限 ${MIN_D}）；v7.7 起为决策主口径`,
 });
 fs.writeFileSync(F, JSON.stringify(local));   // 保持原文件的单行紧凑格式，避免 diff 噪声
 console.log(`✓ 已写入 ${F}`);
