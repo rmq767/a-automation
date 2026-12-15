@@ -106,6 +106,24 @@ async function txQuotes(codes) {
   }
   return Object.keys(out).length ? out : null;
 }
+// 新浪日K（第三备用源，不复权）：[{day, close, volume(股)}]
+// v7.11（2026-12-15）：云端新出口 IP 下东财 push2his 直接断连（Empty reply）、腾讯 ifzq 全站返回
+// WAF 501 拦截页 → 两源同时不可达会令引擎退出码 3。实测新浪 getKLineData 可用，仅作第三兜底；
+// 该序列不复权，日K元数据里必须标注来源，报告降级表同步披露。
+async function sinaKline(code) {
+  const u = `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${code}&scale=240&ma=no&datalen=300`;
+  for (let t = 0; t < 3; t++) {
+    const r = await get(u, { Referer: 'https://finance.sina.com.cn/' }, false);
+    if (r.status === 200 && r.body && r.body.trim().startsWith('[')) {
+      try {
+        const arr = JSON.parse(r.body);
+        if (arr && arr.length) return arr.map(x => ({ d: x.day, c: +x.close, vol: +x.volume, amt: +x.close * +x.volume }));
+      } catch (e) { /* 落到重试 */ }
+    }
+    await sleep(500 * (t + 1));
+  }
+  return null;
+}
 // 腾讯前复权日K：[date, open, close, high, low, volume(手)]
 // v5.6（2026-11-30）：web.ifzq.gtimg.cn 对高频请求返回 501（HTML 拦截页，引擎因此退出码 3），
 // 改用同源代理 proxy.finance.qq.com（路径 /ifzqgtimg/...）并加 3 次重试；解析改 utf8。
@@ -208,8 +226,16 @@ if (Object.keys(kl).length < K_EM.length) {
   const need = K_EM.filter(s => !kl[s]).map((_, j) => K_TX[K_EM.indexOf(_)]);
   const ks = await Promise.all(need.map(c => txKline(c)));
   need.forEach((code, idx) => { if (ks[idx]) kl['1.' + code.slice(2)] = ks[idx]; });
+  // 腾讯也不可达时启用第三兜底（新浪·不复权）
+  const miss2 = K_EM.filter(s => !kl[s]).map(s => K_TX[K_EM.indexOf(s)]);
+  if (miss2.length) {
+    const ks2 = await Promise.all(miss2.map(c => sinaKline(c)));
+    let usedSina = false;
+    miss2.forEach((code, idx) => { if (ks2[idx]) { kl['1.' + code.slice(2)] = ks2[idx]; usedSina = true; } });
+    if (usedSina) src.kline = (Object.keys(kl).length > miss2.length ? src.kline + '+' : '') + '新浪(兜底·不复权)';
+  }
 }
-if (!Object.keys(kl).length) { console.error('FATAL: 行情两源均不可达（东财 push2/push2his + 腾讯），本次不得给出任何买卖动作'); process.exit(3); }
+if (!Object.keys(kl).length) { console.error('FATAL: 行情日K三源均不可达（东财 push2/push2his + 腾讯 + 新浪），本次不得给出任何买卖动作'); process.exit(3); }
 
 if (R.bkEm.d?.data?.diff) for (const x of R.bkEm.d.data.diff) (secIds[x.f12] = x);
 const sect = {}; for (const x of (R.bkEm.d?.data?.diff || [])) sect[x.f12] = x;
