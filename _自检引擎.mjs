@@ -20,7 +20,7 @@ const warn = (n, d = '') => res.push({ lv: 'WARN', n, d });
 const close = (a, b, tol = 0.011) => Math.abs(a - b) <= tol;
 const rd = f => JSON.parse(fs.readFileSync(DIR + f, 'utf8'));
 // 自检会真实跑引擎并生成 .tmp_calc/.tmp_raw；若运行前不存在，结束时要清掉，保证「无残留」成立
-const HAD_TMP = [' .tmp_calc.json', '.tmp_raw.json'].map(f => fs.existsSync(DIR + f.trim()));
+const HAD_TMP = ['.tmp_calc.json', '.tmp_raw.json'].map(f => fs.existsSync(DIR + f));
 
 // ---------- A. 语法 ----------
 const SCRIPTS = ['_盘中引擎.mjs', '_回测.mjs', '_检查报告.mjs', '_更新估值.mjs', '_自检引擎.mjs'];
@@ -217,28 +217,15 @@ else {
     else ok('目标权益不超硬顶', `${st.eqTargetPct}% ≤ ${ST.equityHardCapPct}%`);
   }
 
-  // ---------- F. 检查器：对最新已交付报告 0 FAIL（只配对「同日报告 + 同日 calc」） ----------
-  // 顺序要求：必须放在 G 补做（--asof）之前。补做会用历史日 calc 覆盖 .tmp_calc.json，
-  // 之后若再拿它核对最近报告，就会把「回填日 calc vs 最近报告」误判为 FAIL（2026-12-03 假阳性）。
-  // 这里按 calc 的复盘日（strategyTarget.asof）与报告文件名日期配对；不同日 → WARN 跳过，不判 FAIL。
-  const reports = fs.readdirSync(DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
-  const lastRpt = reports[reports.length - 1];
-  if (lastRpt) {
-    const rptDate = lastRpt.replace(/\.md$/, '');
-    const calcAsOf = calc ? (calc.strategyTarget?.asof || calc.clock?.asof || calc.clock?.todayKlineDate || null) : null;
-    if (!calc) warn('检查器对最近报告 0 FAIL', `无 .tmp_calc.json（${rptDate} 无同日 calc）→ 跳过`);
-    else if (calcAsOf !== rptDate) warn('检查器对最近报告 0 FAIL', `calc 属 ${calcAsOf ?? '未知'} 日、报告属 ${rptDate} 日 → 不同日不比对`);
-    else {
-      let co = '', cc = 0;
-      try { co = execFileSync(process.execPath, [DIR + '_检查报告.mjs', DIR + lastRpt], { encoding: 'utf8' }); }
-      catch (e) { cc = e.status ?? -1; co = String(e.stdout || '') + String(e.stderr || ''); }
-      const fails = (co.match(/\[FAIL\]/g) || []).length;
-      if (fails === 0) ok('检查器对最近报告 0 FAIL', `${lastRpt}（退出码 ${cc}）`);
-      else bad('检查器对最近报告 0 FAIL', `${lastRpt} 有 ${fails} 个 FAIL`);
-    }
-  }
-
-  // ---------- G. 补做模式（上一交易日） ----------
+  // ---------- G. 补做模式（上一交易日）：calc 写独立文件，不覆盖当日 calc ----------
+  // v7.12（2026-12-16 审计 P0-2）：原来补做无条件写 .tmp_calc.json，把「当日 calc」换成 P 日内容，
+  // 之后 _检查报告 / F 段拿到的 calc 是「日期字段=T、内容=P」。现引擎在 --asof 时写 `.tmp_calc_<P>.json`，
+  // 本段只读那个文件；并在结束前把当日 calc/raw 原样恢复（防未来引擎回退成覆盖写法）。
+  const SNAP = ['.tmp_calc.json', '.tmp_raw.json'].map(f => {
+    const p = DIR + f;
+    return { f, had: fs.existsSync(p), body: fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null };
+  });
+  const BACKFILL_CALC = `.tmp_calc_${P}.json`;
   if (P && fs.existsSync(DIR + '_盘中引擎.mjs')) {
     let out2 = '', c2 = 0;
     try { out2 = execFileSync(process.execPath, [DIR + '_盘中引擎.mjs', '--no-board', '--asof', P], { encoding: 'utf8', timeout: 300000, cwd: DIR }); }
@@ -246,9 +233,9 @@ else {
     if (c2 === 0) ok('补做模式运行', `--asof ${P} 退出码 0`);
     else bad('补做模式运行', `退出码 ${c2}`);
     try {
-      const c2j = rd('.tmp_calc.json');
+      const c2j = rd(BACKFILL_CALC);
       const st2 = c2j.strategyTarget || {};
-      if (st2.asof === P && st2.backfill === true) ok('补做 asof 标记', `${st2.asof}`);
+      if (st2.asof === P && st2.backfill === true) ok('补做 asof 标记', `${st2.asof}（写 ${BACKFILL_CALC}）`);
       else bad('补做 asof 标记', `asof=${st2.asof} backfill=${st2.backfill}`);
       // 全部真实净值时，E 必须等于 Σ份额×base
       const allReal = Object.values(c2j.V).every(v => v.isReal);
@@ -261,7 +248,46 @@ else {
       const p2 = pctAt(pbS, 'pb', P);
       if (p2 !== null && close(p2, st2.pbLocal, 0.15)) ok('补做分位按复盘日截断', `${st2.pbLocal}% vs 复算 ${p2}%`);
       else if (p2 !== null) bad('补做分位按复盘日截断', `calc ${st2.pbLocal}% ≠ 复算 ${p2}%`);
-    } catch (e) { bad('补做 calc 读取', e.message); }
+    } catch (e) { bad('补做 calc 读取', `读 ${BACKFILL_CALC} 失败：` + e.message); }
+  }
+  // 恢复当日 calc/raw（补做不得改动它们）
+  for (const s of SNAP) {
+    const p = DIR + s.f;
+    if (s.had) {
+      if (!fs.existsSync(p) || fs.readFileSync(p, 'utf8') !== s.body) { fs.writeFileSync(p, s.body); }
+    } else if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
+
+  // ---------- F. 检查器：对最近报告**核心四条断言必须真跑且 PASS** ----------
+  // v7.12（2026-12-16 审计 P0-2）：原 F 段「同日报告 + 同日 calc」才比对，报告尚未写出时恒跳过，
+  // 实测 12-15 报告 8 PASS/2 WARN、E/TOT/Tech/目标仓四条核心断言全部跳过。现改为：
+  //   ① 配对键只用 strategyTarget.asof；② 补做 calc（.tmp_calc_<P>.json）可作为上一交易日报告的配对 calc；
+  //   ③ 四条核心断言必须出现 [PASS]，任一为 WARN（跳过）或 FAIL 即判 FAIL——不允许「静默跳过」。
+  const reports = fs.readdirSync(DIR).filter(f => /^\d{4}-\d{2}-\d{2}\.md$/.test(f)).sort();
+  const lastRpt = reports[reports.length - 1];
+  if (!lastRpt) warn('检查器核心断言', '目录内无 YYYY-MM-DD.md 报告 → 跳过');
+  else {
+    const rptDate = lastRpt.replace(/\.md$/, '');
+    let calcForRpt = null, calcSrc = null;
+    for (const f of [`.tmp_calc_${rptDate}.json`, '.tmp_calc.json']) {
+      if (!fs.existsSync(DIR + f)) continue;
+      try { const j = rd(f); if ((j.strategyTarget?.asof ?? j.clock?.asof ?? null) === rptDate) { calcForRpt = j; calcSrc = f; break; } } catch (e) { /* 下一个 */ }
+    }
+    if (!calcForRpt) warn('检查器核心断言', `${lastRpt} 无 asof=${rptDate} 的 calc（.tmp_calc_${rptDate}.json / .tmp_calc.json 均不匹配）→ 跳过`);
+    else {
+      let co = '', cc = 0;
+      try { co = execFileSync(process.execPath, [DIR + '_检查报告.mjs', DIR + lastRpt], { encoding: 'utf8' }); }
+      catch (e) { cc = e.status ?? -1; co = String(e.stdout || '') + String(e.stderr || ''); }
+      const CORE = ['E 与引擎一致', 'TOT 与引擎一致', 'Tech 与引擎一致', '目标仓行'];
+      const stOf = n => (co.match(new RegExp(`^[^\\n]*\\[(PASS|WARN|FAIL)\\] ${n}`, 'm')) || [])[1] || '缺';
+      const states = CORE.map(n => [n, stOf(n)]);
+      const bads = states.filter(([, s]) => s !== 'PASS');
+      if (bads.length === 0) ok('检查器核心断言真跑 4/4 PASS', `${lastRpt}（配对 ${calcSrc}）`);
+      else bad('检查器核心断言真跑 4/4 PASS', `${lastRpt}：${bads.map(([n, s]) => `${n}=${s}`).join('、')}（配对 ${calcSrc}；跳过＝WARN 不再视为通过）`);
+      const fails = (co.match(/\[FAIL\]/g) || []).length;
+      if (fails === 0) ok('检查器对最近报告 0 FAIL', `${lastRpt}（退出码 ${cc}）`);
+      else bad('检查器对最近报告 0 FAIL', `${lastRpt} 有 ${fails} 个 FAIL`);
+    }
   }
 }
 
@@ -293,6 +319,10 @@ for (const k of ['valuationSource', 'valuationMaxSpreadPp', '--asof']) {
 const TMP_FILES = ['.tmp_calc.json', '.tmp_raw.json'];
 // 运行前不存在 → 清掉本次自检生成的（引擎产物不属于版本控制）
 TMP_FILES.forEach((f, i) => { if (!HAD_TMP[i] && fs.existsSync(DIR + f)) { try { fs.unlinkSync(DIR + f); } catch (e) { /* ignore */ } } });
+// v7.12：本次自检补做（--asof P）生成的独立 calc/raw 一并清掉（不留给下一次误配对）
+if (P) for (const f of [`.tmp_calc_${P}.json`, `.tmp_raw_${P}.json`]) {
+  if (fs.existsSync(DIR + f)) { try { fs.unlinkSync(DIR + f); } catch (e) { /* ignore */ } }
+}
 const tmp = fs.readdirSync(DIR).filter(f => f.startsWith('.tmp_'));
 if (tmp.length) warn('无 .tmp 残留', tmp.join(', ')); else ok('无 .tmp 残留');
 

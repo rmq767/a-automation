@@ -94,31 +94,37 @@ const hitRetired = RETIRED.filter(x => raw.includes(x));
 if (hitRetired.length === 0) ok('未出现已废止判据');
 else warn('未出现已废止判据', `命中：${hitRetired.join('、')}（v6.0 已废止，若为「历史对照」请注明）`);
 
-// ---------- 7. 与引擎 .tmp_calc.json 的 E/TOT 一致性 ----------
-// 2026-12-03 审计修复：calc 会被后一次运行覆盖，拿它复核历史报告会恒误报（11-30／12-01／12-02 三份全 FAIL）。
-// 现先比对「引擎 todayKlineDate」与「报告文件名日期」，不同日 → 只 WARN 跳过，不判 FAIL。
+// ---------- 7. 与引擎 calc 的 E/TOT/Tech 一致性 ----------
+// v7.12（2026-12-16 审计 P0-2）：配对键**只用 strategyTarget.asof**（复盘日），不再用 clock.todayKlineDate。
+// 原因：clock.todayKlineDate 是「运行日 T 的日K末根」，补做 P 日时它仍等于 T，拿它配对会把 P 日内容当成 T 日；
+// asof 才是这条 calc 描述的交易日。补做 calc 现在写独立文件 `.tmp_calc_<P>.json`，本检查优先读它。
 const calcPath = DIR + '.tmp_calc.json';
 const rptDate = (path.basename(file).match(/\d{4}-\d{2}-\d{2}/) || [])[0] || null;
-let calc = null, calcDate = null, sameDayCalc = false;
-if (fs.existsSync(calcPath)) {
-  try {
-    calc = JSON.parse(fs.readFileSync(calcPath, 'utf8'));
-    calcDate = calc.clock?.todayKlineDate || null;
-    sameDayCalc = !!(rptDate && calcDate === rptDate);
-  } catch (e) { calc = null; }
+const calcAsOfOf = c => c?.strategyTarget?.asof ?? c?.clock?.asof ?? null;
+let calc = null, calcDate = null, calcFile = null;
+{
+  const cands = [rptDate ? DIR + `.tmp_calc_${rptDate}.json` : null, calcPath].filter(Boolean);
+  for (const p of cands) {
+    if (!fs.existsSync(p)) continue;
+    try {
+      const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (calcAsOfOf(j) === rptDate) { calc = j; calcDate = rptDate; calcFile = path.basename(p); break; }
+      if (!calc) { calc = j; calcDate = calcAsOfOf(j); calcFile = path.basename(p); }
+    } catch (e) { /* 解析失败 → 试下一个候选 */ }
+  }
 }
-if (!calc) warn('E/TOT/Tech 与引擎一致', '无 .tmp_calc.json（已删除或未跑引擎）→ 跳过');
-else if (!sameDayCalc) warn('E/TOT/Tech 与引擎一致', `calc 属 ${calcDate ?? '未知'} 日、报告属 ${rptDate ?? '未知'} 日 → 不同日不比对（当日交付时再查）`);
-else {
-  const need = [['E', calc.E], ['TOT', calc.TOT], ['Tech', calc.Tech]];
+const sameDayCalc = !!(calc && rptDate && calcDate === rptDate);
+if (!calc) warn('calc 配对', '无 .tmp_calc*.json（已删除或未跑引擎）→ 数值断言跳过');
+else if (!sameDayCalc) warn('calc 配对', `calc 的 asof=${calcDate ?? '未知'}、报告属 ${rptDate ?? '未知'} 日 → 不同日不比对（${calcFile}）`);
+if (calc && sameDayCalc) {
   // 2026-11-30 修洞：原比对 Math.round(v)（80474.58→80475）而报告写的是带两位小数的 80,474.58 → 恒误报；
   // 现同时接受「整数四舍五入值」与「两位小数值」两种写法（去千分位后比对）。
-  const miss = need.filter(([, v]) => v != null
-    && !flat.includes(String(Math.round(v)))
-    && !flat.includes(Number(v).toFixed(2))
-    && !raw.includes(String(v)));
-  if (miss.length === 0) ok('E/TOT/Tech 与引擎一致', `E ${calc.E}｜TOT ${calc.TOT}｜Tech ${calc.Tech}`);
-  else bad('E/TOT/Tech 与引擎一致', `报告未出现：${miss.map(([k, v]) => k + '=' + v).join('、')}（引擎 .tmp_calc.json，可能用了旧数或手算）`);
+  const has = v => v != null && (flat.includes(String(Math.round(v))) || flat.includes(Number(v).toFixed(2)) || raw.includes(String(v)));
+  // v7.12：E／TOT／Tech 拆成三条独立断言，便于自检逐个确认「真正执行」而不是整块跳过
+  for (const [k, v] of [['E', calc.E], ['TOT', calc.TOT], ['Tech', calc.Tech]]) {
+    if (has(v)) ok(`${k} 与引擎一致`, `${k} ${v}（${calcFile}，asof ${calcDate}）`);
+    else bad(`${k} 与引擎一致`, `报告未出现 ${k}=${v}（引擎 ${calcFile}，可能用了旧数或手算）`);
+  }
   // v7.12（P0-1）：引擎判「净值含推算」时，报告不得把「5/5 取到」当结论，必须明写「净值含推算」
   if (calc.navEstimated) {
     if (/净值含推算|含推算/.test(raw)) ok('净值推算已披露', `真实 ${calc.navRealCount}/${Object.keys(calc.V).length}，推算：${(calc.navEstimatedCodes || []).join('、')}`);
@@ -132,8 +138,8 @@ if (negRows.length) bad('减仓金额非负', `操作卡赎回行的金额单元
 else ok('减仓金额非负');
 
 // ---------- 9. 目标仓与引擎一致（v6.0 唯一决策段） ----------
-if (!calc) warn('目标仓行', '无 .tmp_calc.json → 跳过');
-else if (!sameDayCalc) warn('目标仓行', `calc 属 ${calcDate ?? '未知'} 日、报告属 ${rptDate ?? '未知'} 日 → 不同日不比对`);
+if (!calc) warn('目标仓行', '无 .tmp_calc*.json → 跳过');
+else if (!sameDayCalc) warn('目标仓行', `calc 的 asof=${calcDate ?? '未知'}、报告属 ${rptDate ?? '未知'} 日 → 不同日不比对`);
 else {
   try {
     const st = calc.strategyTarget;

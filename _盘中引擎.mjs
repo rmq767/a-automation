@@ -969,8 +969,12 @@ const out = {
     note: head + tail
   };
 }
-fs.writeFileSync(DIR + '.tmp_calc.json', JSON.stringify(out, null, 1));
-fs.writeFileSync(DIR + '.tmp_raw.json', JSON.stringify(R));
+// v7.12（2026-12-16 审计 P0-2）：补做（--asof P）的 calc 写到**独立文件** `.tmp_calc_<P>.json`，
+// 绝不覆盖当日 `.tmp_calc.json`——否则后续 _检查报告 会拿「日期字段=T、内容=P」的 calc 去核对，恒误报。
+const CALC_FILE = IS_BACKFILL ? `.tmp_calc_${ASOF}.json` : '.tmp_calc.json';
+const RAW_FILE = IS_BACKFILL ? `.tmp_raw_${ASOF}.json` : '.tmp_raw.json';
+fs.writeFileSync(DIR + CALC_FILE, JSON.stringify(out, null, 1));
+fs.writeFileSync(DIR + RAW_FILE, JSON.stringify(R));
 
 // ---------- 9. 人读摘要（报告可直接引用；时间预算超标自动告警）----------
 const L = [];
@@ -1029,4 +1033,4 @@ L.push(`[趋势] 512480 分时 ${out.trend.n || 0} 根 ${out.trend.from || ''}�
 if (out.board !== 'skipped' && !out.board.indIn.length) L.push('  ⚠️ 全市场行业/概念榜未取到（东财 clist 对本机全链路失效：带 ut 参数／82.push2／push2delay 均返回空，而同一时刻 ulist 正常 → 接口级失效、非解析 bug，2026-11-02 复现）→ 第 4 章写「全市场榜＝未获取到」');
 console.log(L.join('\n'));
 if (out.board && out.board !== 'skipped') console.log('[榜单] 行业流入 ' + out.board.indIn.slice(0, 5).join(' ') + ' ｜ 行业流出 ' + out.board.indOut.slice(0, 5).join(' ') + '\n[榜单] 概念流入 ' + out.board.cptIn.slice(0, 5).join(' ') + ' ｜ 概念流出 ' + out.board.cptOut.slice(0, 5).join(' '));
-console.log('写入 .tmp_calc.json / .tmp_raw.json（交付后需删除）');
+console.log(`写入 ${CALC_FILE} / ${RAW_FILE}（交付后需删除）`);
