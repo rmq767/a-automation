@@ -68,7 +68,7 @@ const dupD = new Set(pbS.map(x => x.d)).size !== pbS.length;
 if (dupD) bad('估值序列无重复日期'); else ok('估值序列无重复日期');
 const asOf = pbS[pbS.length - 1].d;
 const daysOld = Math.round((new Date(new Date().toLocaleDateString('sv-SE')) - new Date(asOf)) / 864e5);
-if (daysOld > 21) bad('估值序列新鲜度', `末点 ${asOf}，已 ${daysOld} 天未更新（>21 天引擎会退回蛋卷 API 口径）`);
+if (daysOld > 21) bad('估值序列新鲜度', `末点 ${asOf}，已 ${daysOld} 天未更新（>21 天引擎会告警并须立即跑 \`_更新估值.mjs\`，不退回蛋卷口径）`);
 else ok('估值序列新鲜度', `末点 ${asOf}（${daysOld} 天前）`);
 
 // 分位独立重算（与引擎/回测同公式）

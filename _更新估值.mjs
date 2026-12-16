@@ -53,7 +53,7 @@ try {
 } catch (e) {
   // 不允许静默、也不抛堆栈：明确告知原因并保持文件不变（退出码 1）
   console.error(`✗ 拉取蛋卷估值序列失败：${e.message}`);
-  console.error(`  本地序列保持原样（末点 ${local.pb?.[local.pb.length - 1]?.d ?? '—'}）。下一步：检查 danjuanfunds.com 可达性后重跑；若本地末点距今 >21 天，引擎会自动退回蛋卷 API 口径并在摘要标「已过期」。`);
+  console.error(`  本地序列保持原样（末点 ${local.pb?.[local.pb.length - 1]?.d ?? '—'}）。下一步：检查 danjuanfunds.com 可达性后重跑；若本地末点距今 >21 天，引擎会在摘要告警（pbLocalStale），不退回蛋卷口径，须尽快重跑本脚本。`);
   process.exit(1);
 }
 
