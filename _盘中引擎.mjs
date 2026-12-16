@@ -12,7 +12,7 @@
 //   ② 新增历史数据/交易日历.json（每次运行由 510300 日K 补写），A0 缺口自愈改用它做基准。
 //   已删除 Q1~Q5／B1-B2／左侧阶梯／定投分档／缺口分批／成交额门／f62-f184 资金门／252 日回撤闸门／55% 再平衡／14:45 盘中卡的**全部计算与摘要行**，
 //   旧键也不再读 _参数.json（参数文件同步清理）。取数、净值推算、相关矩阵、参照技术位等**纯读数**保留，但不参与动作。
-// 退出码：0 正常｜3 行情两源均失败（报告只能写「未能取到实时行情」，禁止给买卖动作）
+// 退出码：0 正常｜3 行情日K 三源覆盖不齐、或末根K线日期≠今天（非补做）→ 报告只能写「未能取到实时行情」，禁止给买卖动作
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -149,6 +149,39 @@ async function txKline(code) {
   return null;
 }
 
+// ---------- 3b. v7.12（2026-12-15 审阅结论）：新浪兜底序列不复权 → 除权跳空 fail-closed ----------
+// 300 根窗口内一旦出现除权级跳空（单日跌幅 >25%，或比参照指数 510300 同日多跌 >15pp／多涨 >25pp＝「与参照指数走势严重不符」），
+// 即剪断序列、只保留跳空之后的根。剪断后不足 200／250 根时 MA200、250 日高等技术位一律 null，
+// 趋势按「数据缺失」处理 → trendKnown=false → eqTarget=null。宁可不出结论，也不出错结论。
+// 注：① 不做任何复权推算（无分红/拆分数据，自造复权因子风险更大）；
+//     ② 偏离判定非对称——除权只会让价格向下跳，向上只在反向拆分（份额合并）时才出现，故上阈值放宽到 25pp，
+//        避免把 20% 涨跌幅限制内的科创/半导体 ETF 涨停日误判为除权（2026-11-04 588170 +20% 曾误报）。
+const SINA_GAP_DROP = 25;      // 单日跌幅阈值（%）
+const SINA_GAP_DEV_DN = 15;    // 比参照指数同日多跌的阈值（%）
+const SINA_GAP_DEV_UP = 25;    // 比参照指数同日多涨的阈值（%）（正常 ETF 涨跌幅上限 20%，不会误伤）
+function findGapIndex(bars, refBars) {
+  const refC = new Map((refBars || []).map(x => [x.d, x.c]));
+  for (let i = 1; i < bars.length; i++) {
+    const p0 = bars[i - 1].c, p1 = bars[i].c;
+    if (!(p0 > 0) || !(p1 > 0)) return i;                       // 价格异常同样按跳空处理（保守）
+    const r = (p1 / p0 - 1) * 100;
+    if (r <= -SINA_GAP_DROP) return i;
+    const r0 = refC.get(bars[i - 1].d), r1 = refC.get(bars[i].d);
+    if (r0 > 0 && r1 > 0) {
+      const dev = r - (r1 / r0 - 1) * 100;
+      if (dev <= -SINA_GAP_DEV_DN || dev >= SINA_GAP_DEV_UP) return i;
+    }
+  }
+  return -1;
+}
+// 取数台账：.tmp_* 交付后即删，来源必须留痕（每次运行追加一行）
+const TAKEF = DIR + '历史数据/取数台账.jsonl';
+function appendTakeLog(rec) {
+  try {
+    fs.appendFileSync(TAKEF, JSON.stringify({ ts: new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' }), ...rec }) + '\n');
+  } catch (e) { /* 台账写失败不影响主流程 */ }
+}
+
 // ---------- 4. 并行取数（主源东财，全部同时发起；净值独立）----------
 const jobs = {};
 jobs.snapEm = jget(`https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${MK_SEC.map(x => x.em).join(',')}&fields=f12,f14,f2,f3,f6,f8,f10,f62,f137,f184,f124`, MK);
@@ -217,34 +250,89 @@ if (Object.keys(secIds).length < MK_SEC.length) {
 for (const em in secIds) snap[em.split('.')[1]] = secIds[em];
 
 const kl = {};
+// v7.12：日K 逐标的记账（来源／剪断位置），供兜底披露、技术位 fail-closed 与取数台账使用
+const kmeta = {};
 for (let i = 0; i < K_EM.length; i++) {
   const s = K_EM[i], o = R['k' + s];
-  if (o.d?.data?.klines) kl[s] = o.d.data.klines.map(x => { const p = x.split(','); return { d: p[0], c: +p[1], amt: +(p[2] || 0) }; });
+  if (o.d?.data?.klines) { kl[s] = o.d.data.klines.map(x => { const p = x.split(','); return { d: p[0], c: +p[1], amt: +(p[2] || 0) }; }); kmeta[s] = { src: '东财', cut: null }; }
 }
 if (Object.keys(kl).length < K_EM.length) {
   src.kline = Object.keys(kl).length ? '东财push2+腾讯补' : '腾讯(备用)';
   const need = K_EM.filter(s => !kl[s]).map((_, j) => K_TX[K_EM.indexOf(_)]);
   const ks = await Promise.all(need.map(c => txKline(c)));
-  need.forEach((code, idx) => { if (ks[idx]) kl['1.' + code.slice(2)] = ks[idx]; });
+  need.forEach((code, idx) => { const key = '1.' + code.slice(2); if (ks[idx]) { kl[key] = ks[idx]; kmeta[key] = { src: '腾讯', cut: null }; } });
   // 腾讯也不可达时启用第三兜底（新浪·不复权）
   const miss2 = K_EM.filter(s => !kl[s]).map(s => K_TX[K_EM.indexOf(s)]);
   if (miss2.length) {
     const ks2 = await Promise.all(miss2.map(c => sinaKline(c)));
-    let usedSina = false;
-    miss2.forEach((code, idx) => { if (ks2[idx]) { kl['1.' + code.slice(2)] = ks2[idx]; usedSina = true; } });
-    if (usedSina) src.kline = (Object.keys(kl).length > miss2.length ? src.kline + '+' : '') + '新浪(兜底·不复权)';
+    const gotSina = [];
+    miss2.forEach((code, idx) => { const key = '1.' + code.slice(2); if (ks2[idx]) { kl[key] = ks2[idx]; kmeta[key] = { src: '新浪', cut: null }; gotSina.push(key); } });
+    if (gotSina.length) src.kline = (Object.keys(kl).length > miss2.length ? src.kline + '+' : '') + '新浪(兜底·不复权)';
+    // 剪断除权跳空：510300 是趋势参照 → 先按单日跌幅剪它，再把它（剪断后）当其余标的的同日偏离基准
+    if (gotSina.length) {
+      const order = gotSina.includes('1.510300') ? ['1.510300', ...gotSina.filter(k => k !== '1.510300')] : gotSina;
+      for (const key of order) {
+        // 300 根内可能不止一次除权（拆分+分红）：逐次剪到最后一个跳空，剪完再扫，保证保留段口径一致
+        let bars = kl[key], dropped = 0, at = null;
+        for (;;) {
+          const gi = findGapIndex(bars, key === '1.510300' ? null : kl['1.510300']);
+          if (gi <= 0) break;
+          dropped += gi; at = bars[gi].d; bars = bars.slice(gi);
+        }
+        if (at) { kmeta[key].cut = { at, dropped }; kl[key] = bars; }
+      }
+    }
   }
 }
-if (!Object.keys(kl).length) { console.error('FATAL: 行情日K三源均不可达（东财 push2/push2his + 腾讯 + 新浪），本次不得给出任何买卖动作'); process.exit(3); }
+// v7.12 全有或全无：日K 覆盖不齐（任一参照标的缺失）即 exit 3，禁止给出任何买卖动作
+const K_MISS = K_EM.filter(s => !kl[s]);
+if (K_MISS.length) {
+  const missCd = K_MISS.map(s => s.split('.')[1]);
+  console.error(`FATAL: 行情日K覆盖不齐（东财 push2his + 腾讯 + 新浪三源仍缺 ${missCd.join('、')}），本次不得给出任何买卖动作`);
+  appendTakeLog({ result: 'fatal', reason: 'kline-coverage', missing: missCd, quote: src.quote, kline: src.kline });
+  process.exit(3);
+}
 
 if (R.bkEm.d?.data?.diff) for (const x of R.bkEm.d.data.diff) (secIds[x.f12] = x);
 const sect = {}; for (const x of (R.bkEm.d?.data?.diff || [])) sect[x.f12] = x;
 const boardOK = !!(R.bkEm.d?.data?.diff);
 
-const today = kl['1.510300'] ? kl['1.510300'].slice(-1)[0].d : null;
+const today = kl['1.510300'].slice(-1)[0].d;
 // v7.8：复盘日＝--asof 指定值（补做历史日）或今日。today 仍是真实运行日，用于落库/日历/快照判定。
 const ASOF = ASOF_ARG || today;
 const IS_BACKFILL = !!(ASOF && today && ASOF !== today);
+
+// ---------- 5a. v7.12 末根K线日期闸门（fail-closed）----------
+// 报告日期必须与日K末根同日，否则「报告写 T 日、数据其实是 T-1」会悄悄错一天。
+// 补做模式（--asof P）例外：只要求日K覆盖到 P（含）之后，末根不必等于运行日。
+const _todayCN = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const _lastBar = {}; for (const s of K_EM) _lastBar[s.split('.')[1]] = kl[s][kl[s].length - 1].d;
+const _dateBad = Object.entries(_lastBar).filter(([, d]) => IS_BACKFILL ? d < ASOF : d !== _todayCN);
+if (_dateBad.length) {
+  console.error(`FATAL: 日K末根日期校验失败（${IS_BACKFILL ? `补做日 ${ASOF}` : `今天 ${_todayCN}`}）：${_dateBad.map(([c, d]) => `${c}=${d}`).join('、')} → 本次不得给出任何买卖动作（防止报告日期错一天）`);
+  appendTakeLog({ result: 'fatal', reason: 'kline-last-date', expect: IS_BACKFILL ? ASOF : _todayCN, lastBar: _lastBar, quote: src.quote, kline: src.kline });
+  process.exit(3);
+}
+
+// ---------- 5b. v7.12 兜底机制化披露（报告降级表逐条抄录）----------
+const _sinaCds = Object.keys(kmeta).filter(k => kmeta[k].src === '新浪').map(k => k.split('.')[1]);
+if (_sinaCds.length) {
+  console.error(`⚠️ 日K 走新浪兜底（不复权）：${_sinaCds.join('、')}（共 ${_sinaCds.length} 只）→ 报告降级表须逐字抄录本行`);
+  const _cuts = Object.keys(kmeta).filter(k => kmeta[k].src === '新浪' && kmeta[k].cut)
+    .map(k => `${k.split('.')[1]}（跳空 ${kmeta[k].cut.at}，剪掉前 ${kmeta[k].cut.dropped} 根、保留 ${kl[k].length} 根）`);
+  console.error(_cuts.length
+    ? `⚠️ 兜底序列检出除权级跳空→已剪断：${_cuts.join('、')}｜MA200/250日高等技术位按 null、趋势判「数据缺失」、eqTarget=null`
+    : `⚠️ 兜底序列 300 根窗口内未检出除权级跳空（单日跌幅≤${SINA_GAP_DROP}%、较 510300 同日多跌≤${SINA_GAP_DEV_DN}pp／多涨≤${SINA_GAP_DEV_UP}pp）`);
+}
+// 取数台账：当日来源留痕（.tmp_* 交付后删除，避免无痕）
+appendTakeLog({
+  d: today, asof: ASOF, backfill: IS_BACKFILL, session: INTRADAY_MODE() ? 'intraday' : 'close',
+  quote: src.quote, kline: src.kline,
+  klineSrc: Object.fromEntries(K_EM.map(s => [s.split('.')[1], kmeta[s].src])),
+  lastBar: _lastBar,
+  sinaCut: Object.fromEntries(Object.keys(kmeta).filter(k => kmeta[k].cut).map(k => [k.split('.')[1], { gapAt: kmeta[k].cut.at, keptBars: kl[k].length }])),
+});
+
 const refPct = {};
 for (const s in kl) { refPct[s] = {}; for (let i = 1; i < kl[s].length; i++) refPct[s][kl[s][i].d] = (kl[s][i].c / kl[s][i - 1].c - 1) * 100; }
 
@@ -344,7 +432,9 @@ const navOK = holdings.every(h => funds[h.code].latest);
 const reg = {};
 for (const h of holdings) {
   const s = '1.' + refOf[h.code], pairs = [];
-  for (const x of funds[h.code].seq) { if (!x.JZZZL || x.FSRQ === today) continue; if (refPct[s]?.[x.FSRQ] !== undefined) pairs.push([refPct[s][x.FSRQ], +x.JZZZL]); }
+  // v7.12：新浪兜底序列不复权 → 不得进入 β 回归（口径见 自动化指令.md §2）；样本不足时自动退回 fallbackBeta
+  const refUsable = !kmeta[s] || kmeta[s].src !== '新浪';
+  if (refUsable) for (const x of funds[h.code].seq) { if (!x.JZZZL || x.FSRQ === today) continue; if (refPct[s]?.[x.FSRQ] !== undefined) pairs.push([refPct[s][x.FSRQ], +x.JZZZL]); }
   let o = null;
   if (pairs.length >= 40) {
     const n = pairs.length, mx = pairs.reduce((a, p) => a + p[0], 0) / n, my = pairs.reduce((a, p) => a + p[1], 0) / n;
@@ -400,15 +490,18 @@ const TOT = E + CASH;
 const refs = {};
 for (const s in kl) {
   const cd = s.split('.')[1], a = kl[s], sn = snap[cd], price = sn ? sn.f2 : null;
+  // v7.12：新浪兜底序列已剪断（不复权）→ 200／250 日级技术位一律不判，返回 null
+  const cut = kmeta[s]?.cut ?? null;
   const arr = a.map((x, i) => (i === a.length - 1 && x.d === today && price !== null) ? { ...x, c: price } : x);
   const m = n => arr.length < n ? null : +(arr.slice(-n).reduce((t, x) => t + x.c, 0) / n).toFixed(4);
   const w250 = a.slice(-251, -1), lows = w250.map(x => x.c);
+  const win250OK = !cut && lows.length >= 250;   // 剪断后窗口不满 → 250 日级读数全部 null
   const prev3 = a.slice(-4, -1).map(x => x.c);
   // ⚠️ consec 的口径＝「今日收盘低于前 3 日收盘的天数」，不是「连续创 250 日收盘新低天数」（2026-11-02 发现的字段语义缺陷，11-03 修注）
   let consec = 0; if (price !== null) for (const pv of prev3) if (price < pv) consec++;
   // 真正口径：从最新一根往回数，逐日 vs 该日之前 250 根的最低收盘
   let newLowStreak250 = 0;
-  for (let i = arr.length - 1; i >= Math.max(1, arr.length - 10); i--) {
+  if (!cut) for (let i = arr.length - 1; i >= Math.max(1, arr.length - 10); i--) {
     const prior = arr.slice(Math.max(0, i - 250), i).map(x => x.c);
     if (!prior.length) break;
     if (arr[i].c < Math.min(...prior)) newLowStreak250++; else break;
@@ -467,16 +560,16 @@ for (const s in kl) {
   };
   refs[cd] = {
     name: sn ? sn.f14 : null, price, chg: sn ? sn.f3 : null, liangbi: sn ? sn.f10 : null, amount: todayAmt, turnover: sn ? sn.f8 : null,
-    ma20: m(20), ma60: m(60), ma120: m(120), ma200: m(200), vma20: price && m(20) ? +((price / m(20) - 1) * 100).toFixed(2) : null,
-    vma200: price && m(200) ? +((price / m(200) - 1) * 100).toFixed(2) : null,
+    ma20: m(20), ma60: m(60), ma120: m(120), ma200: cut ? null : m(200), vma20: price && m(20) ? +((price / m(20) - 1) * 100).toFixed(2) : null,
+    vma200: !cut && price && m(200) ? +((price / m(200) - 1) * 100).toFixed(2) : null,
     vma120: price && m(120) ? +((price / m(120) - 1) * 100).toFixed(2) : null,
     aboveMA20Streak: aboveStreak(20, 5), aboveMA120Streak: aboveStreak(120, 5), belowMA120Streak: belowStreak(120, 5),
-    min250prev: Math.min(...lows), newLow: price !== null && price < Math.min(...lows),
+    min250prev: win250OK ? Math.min(...lows) : null, newLow: (win250OK && price !== null) ? price < Math.min(...lows) : null,
     // 2026-11-30 补齐：Q1(b) 的显著性安全垫需要 σ_daily 与新低幅度，此前报告只能手算
     sigmaDaily: (() => { const rs = []; for (let i = Math.max(1, a.length - 60); i < a.length; i++) rs.push((a[i].c / a[i - 1].c - 1) * 100); if (rs.length < 20) return null; const mu = rs.reduce((t, x) => t + x, 0) / rs.length; return +Math.sqrt(rs.reduce((t, x) => t + (x - mu) ** 2, 0) / (rs.length - 1)).toFixed(2); })(),
-    newLowPct: price !== null ? +((price / Math.min(...lows) - 1) * 100).toFixed(2) : null,
+    newLowPct: (win250OK && price !== null) ? +((price / Math.min(...lows) - 1) * 100).toFixed(2) : null,
     belowPrev3Days: consec, newLowStreak250, cumDrop3d: price && prev3.length ? +((price / a[a.length - 4].c - 1) * 100).toFixed(2) : null,
-    h250: Math.max(...lows), vhigh250: price ? +((price / Math.max(...lows) - 1) * 100).toFixed(2) : null,
+    h250: win250OK ? Math.max(...lows) : null, vhigh250: (win250OK && price) ? +((price / Math.max(...lows) - 1) * 100).toFixed(2) : null,
     avg5AmtYi: avg5 ? +(avg5 / 1e8).toFixed(2) : null,
     amtVs5dPct: avg5 && todayAmt ? +((todayAmt / avg5 - 1) * 100).toFixed(1) : null,
     // Q1 替代触发：连续 ≥3 个交易日创收盘新低 且 3 日累计跌幅 >3%
@@ -486,7 +579,9 @@ for (const s in kl) {
     ma5: m(5), vma5: price && m(5) ? +((price / m(5) - 1) * 100).toFixed(2) : null,
     dif: difA.length ? +difA[iL].toFixed(4) : null, dea: deaA.length ? +deaA[iL].toFixed(4) : null,
     hist: histA.length ? +histA[iL].toFixed(4) : null, histPrev: histA.slice(-5, -1).map(x => +x.toFixed(4)),
-    histConverging, macdCross, rsi14, dims
+    histConverging, macdCross, rsi14, dims,
+    // v7.12：日K来源与剪断标记（报告降级表与本摘要行据此披露）
+    klineSrc: kmeta[s]?.src ?? null, truncatedAt: cut ? cut.at : null
   };
 }
 // ---------- 5a. v6.0：结构固定 宽基 60% / 科技 40%（不再有上/中/下行三态切换）----------
@@ -685,6 +780,8 @@ const out = {
   // 均线按 trendMa 现算（旧版写死 `maN===200 ? ma200 : null`，改参数会静默变成趋势关闭）
   const klRef = kl['1.' + trendCode] || [];
   // v7.8：补做历史日时，趋势必须用「复盘日收盘 vs 截至复盘日的 MA」，不得用运行日的实时价/盘中根
+  // v7.12：新浪兜底序列已剪断（不复权）→ 趋势不可判，按「数据缺失」处理（fail-closed）
+  const trendCut = kmeta['1.' + trendCode]?.cut ?? null;
   let px, maVal;
   if (IS_BACKFILL) {
     const upto = klRef.filter(x => x.d <= ASOF);
@@ -695,6 +792,7 @@ const out = {
       ? +(klRef.slice(-maN).reduce((t, x) => t + x.c, 0) / maN).toFixed(4) : null);
     px = refC.price ?? null;
   }
+  if (trendCut) maVal = null;
   const trendKnown = maVal !== null && px !== null;
   const trendOn = trendKnown ? px >= maVal : null;   // 文档口径＝收盘 ≥ MA200
   // v6.4（2026-12-03 审计裁决）：阈值 20→12；折扣判定取两口径中**较高**的分位（都低于阈值才不打折＝保守侧）
@@ -815,7 +913,7 @@ const out = {
 
   const head = pb === null
     ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
-    : `PB 分位 ${pb}%（主口径=${pbSrc === 'local' ? '本地序列·回测同源' : '蛋卷 API'}｜交叉校验 蛋卷 ${pbApi ?? '—'}%／本地 ${pbLocal ?? '—'}%${pbLocalStale ? '（本地文件超 21 日未更新→退回蛋卷）' : ''}）${valConflict ? ` ⚠️ 跨源差 ${pbSpread}pp>阈值 ${ST.valuationMaxSpreadPp ?? 8}pp → 取较低档` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? `｜两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pbBold !== null && pbBold < boldBelow ? `，两口径均<${boldBelow}% 底部区不打折` : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
+    : `PB 分位 ${pb}%（主口径=${pbSrc === 'local' ? '本地序列·回测同源' : '蛋卷 API'}｜交叉校验 蛋卷 ${pbApi ?? '—'}%／本地 ${pbLocal ?? '—'}%${pbLocalStale ? '（本地文件超 21 日未更新→退回蛋卷）' : ''}）${valConflict ? ` ⚠️ 跨源差 ${pbSpread}pp>阈值 ${ST.valuationMaxSpreadPp ?? 8}pp → 取较低档` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? `｜两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal ?? '—'} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pbBold !== null && pbBold < boldBelow ? `，两口径均<${boldBelow}% 底部区不打折` : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
   const tail = eqTarget === null ? '（趋势/估值数据不全，本次不出动作）'
     : (!beyond ? ` ≤ 死区 ${db}pp → **不动作**`
       : (singleTooSmall ? ` ＞ 死区 ${db}pp，但缺口折算的单笔不足 100 元 → **不动作（金额过小）**`
@@ -890,7 +988,7 @@ const stalePending = [...new Set(ledger.filter(l => isRedeem(l) && /待确认|�
 if (stalePending.length) L.push(`  ⚠️ 台账近 3 日内有「待确认／待到账」的赎回行（${stalePending.join('、')}）→ **第一节份额可能尚未下调** → 报告必须并列「赎回前／赎回后」两套口径并取较小值出数`);
 if (uncertain.length) L.push(`[存疑待回报] 这些标的的在途委托状态未经用户确认：${uncertain.join('、')} → 动作前必须先问一句`);
 for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr} α${v.alpha === null ? '—' : v.alpha + '%'} t${v.tAlpha === null || v.tAlpha === undefined ? '—' : v.tAlpha}${v.coefWarn ? ' ⚠️β漂移>0.15 已改用兜底' : ''}${v.usedFb ? ' ⚠️回归失败用兜底' : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
-for (const cd in out.refs) { const r = out.refs[cd]; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${r.amtVs5dPct}%｜MA20 ${r.vma20}% MA120 ${r.vma120}% MA200 ${r.vma200}%｜今日创250日新低=${r.newLow}｜距250日高 ${r.vhigh250}%`); }
+for (const cd in out.refs) { const r = out.refs[cd]; const f = v => (v === null || v === undefined) ? '—' : v; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${f(r.amtVs5dPct)}%｜MA20 ${f(r.vma20)}% MA120 ${f(r.vma120)}% MA200 ${f(r.vma200)}%｜今日创250日新低=${f(r.newLow)}｜距250日高 ${f(r.vhigh250)}%${r.truncatedAt ? `｜⚠️ 日K 新浪兜底（不复权）已于 ${r.truncatedAt} 剪断` : (r.klineSrc === '新浪' ? '｜⚠️ 日K 新浪兜底（不复权）' : '')}`); }
 L.push(`[板块f62] ${Object.values(out.sect).map(v => `${v.f14}:${(v.f62 / 1e8).toFixed(2)}亿(f184 ${v.f184}%｜板块${v.f3}%)`).join(' ') || '未获取到'}`);
 
 {
