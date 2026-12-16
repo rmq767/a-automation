@@ -157,10 +157,21 @@ else {
     else if (close(pRe, st.pbLocal, 0.15)) ok('PB 分位独立复算', `calc ${st.pbLocal}% vs 复算 ${pRe}%`);
     else bad('PB 分位独立复算', `calc ${st.pbLocal}% ≠ 复算 ${pRe}%`);
 
-    // 决策口径取值规则
-    const expectSrc = (ST.valuationSource === 'danjuan' || st.pbLocalStale || st.pbLocal === null) ? 'danjuan' : 'local';
-    if (st.valuationSource === expectSrc) ok('决策口径取值规则', `valuationSource=${st.valuationSource}`);
+    // 决策口径取值规则（v7.12 P0-3：决策分位只认本地文件序列，不再回退蛋卷厂商口径）
+    const expectSrc = 'local';
+    if (st.valuationSource === expectSrc) ok('决策口径取值规则', `valuationSource=${st.valuationSource}（文件序列，缺失即降级、不切换口径）`);
     else bad('决策口径取值规则', `calc ${st.valuationSource} ≠ 规则 ${expectSrc}`);
+
+    // v7.12（P0-3）：决策分位不得并入 API 当日点
+    if (st.pbPct !== undefined && st.pbLocal !== undefined) {
+      if (st.pbPct === st.pbLocal) ok('决策分位 = 文件序列', `${st.pbPct}%（校验列 并入API点 ${st.pbWithApi ?? '—'}%，drift ${st.pbDriftPp ?? '—'}pp）`);
+      else bad('决策分位 = 文件序列', `pbPct=${st.pbPct} ≠ pbLocal=${st.pbLocal}（决策被非文件口径污染）`);
+      if (st.pbWithApi !== null && st.pbWithApi !== undefined && st.pbPct !== null) {
+        const expDrift = +Math.abs(st.pbWithApi - st.pbPct).toFixed(1);
+        if (close(st.pbDriftPp ?? -1, expDrift, 0.11)) ok('drift 校验列自洽', `|${st.pbWithApi}−${st.pbPct}|=${st.pbDriftPp}pp`);
+        else bad('drift 校验列自洽', `drift ${st.pbDriftPp} ≠ 复算 ${expDrift}`);
+      }
+    }
 
     // 跨源闸门：跨档或超阈值必须取较低档
     if (st.pbApi !== null && st.pbLocal !== null) {

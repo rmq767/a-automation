@@ -702,19 +702,22 @@ if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaR
   // v7.7（2026-12-03 复核）：实测两源历史 PB 基期不同（2016-2026 区间蛋卷中位 1.456／iFinD 1.372，
   // 同一交易日可差 9%~14%），分位差可达 34pp；而 PB 分布极窄（本地序列 20%→40% 档线仅差 0.08 PB）。
   // 因此决策主口径改本地序列，蛋卷 API 降为实时校验；跨源差 > valuationMaxSpreadPp 时取较低档。
+  // v7.12（2026-12-16 审计 P0-3）：**决策分位只读本地文件序列**——原来把 API 当日点并入序列，
+  // 与 `_回测.mjs`（只读文件）不同源：实测同一序列只读文件 30.6%、并入一个日频点 29.7%，
+  // 而档位对 PB 极敏感（1.335→19.9% 走 50% 档，1.34→21.4% 走 45% 档，0.005 PB ≈ 5pp 权益）。
+  // 现 API 当日点只作**校验列**：另算「并入 API 点」的分位做 drift 对照，超阈值或跨档时显式告警，不参与决策。
   try {
     const j = JSON.parse(fs.readFileSync(DIR + '历史数据/沪深300估值-蛋卷.json', 'utf8'));
     const hist = (j.pb || []).filter(x => Number.isFinite(+x.pb));
-    // v7.7.1（2026-12-03）：按**日期**合并，API 当日值覆盖同日、不重复计入。
-    // 原因：本地序列已由 `_更新估值.mjs` 更新到 T-1，而 API 也返回 T-1 → 原 concat 会把同一天算两次（分母虚增）。
     const byDate = new Map(hist.map(x => [x.d, +x.pb]));
-    if (fullDate) byDate.set(fullDate, +evaRaw.pb);
     // v7.8.1：按**复盘日**截断，与 `_回测.mjs` 的 pbPctAt(d)（只取 x.d <= d）严格同口径。
     // 若本地序列已更新到 T-1 而补做更早的 ASOF，或 API 日期晚于 ASOF，原「全序列」会把未来数据计入 → 前视。
     const cutoff = ASOF || fullDate || null;
+    const pctOf = a => (a.length >= 100 ? +(a.filter(v => v < a[a.length - 1]).length / a.length * 100).toFixed(1) : null);
+    // ① 决策口径：**只读文件序列**（与 _回测.mjs pbPctAt 完全一致：截断 → 末点为当前值 → 严格小于计数）
     const dates = [...byDate.keys()].filter(d => !cutoff || d <= cutoff).sort();
     const arr = dates.map(d => byDate.get(d));
-    if (arr.length >= 100) { const cur = arr[arr.length - 1]; evaOut.pbExpand = +(arr.filter(v => v < cur).length / arr.length * 100).toFixed(1); }
+    evaOut.pbExpand = pctOf(arr);
     evaOut.pbLocalDate = dates.length ? dates[dates.length - 1] : null;
     // 文件新鲜度只看**本地文件末点**（不会被 API 日期「撑新」，否则本地长期不更新也永远判在期）
     evaOut.pbFileDate = hist.length ? hist[hist.length - 1].d : null;
@@ -722,14 +725,25 @@ if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaR
     // v7.8.1：补做时展示的 PB 必须与「截断后的分位」同源，否则报告里会出现「PB 1.3544 / 分位 28.3%」的错配
     if (IS_BACKFILL && dates.length) evaOut.pbValAsOf = +byDate.get(dates[dates.length - 1]).toFixed(4);
     evaOut.pbLocalDupFixed = hist.length > 0 && hist[hist.length - 1].d === fullDate;
+    // ② 校验口径：把 API 当日 PB 并入同一条序列（仅在 API 日期 ≤ 截断日时并入，避免前视），只用于 drift 对照
+    evaOut.pbApiDate = fullDate;
+    if (fullDate && (!cutoff || fullDate <= cutoff)) {
+      const m2 = new Map(byDate); m2.set(fullDate, +evaRaw.pb);
+      const d2 = [...m2.keys()].sort();
+      evaOut.pbWithApi = pctOf(d2.map(d => m2.get(d)));
+      evaOut.pbWithApiN = d2.length;
+    }
+    evaOut.pbDriftPp = (evaOut.pbExpand !== null && evaOut.pbWithApi != null) ? +Math.abs(evaOut.pbWithApi - evaOut.pbExpand).toFixed(1) : null;
     // v7.7.2：PE 分位与「PB-PE 背离」「隐含 ROE 分位」也走**同一条本地序列**（§4 报告要求写背离，此前需手算）
+    // v7.12：同样不再并入 API 当日点，保持与 PB 同一条文件序列
     const peHist = (j.pe || []).filter(x => Number.isFinite(+x.pe));
     const byDatePe = new Map(peHist.map(x => [x.d, +x.pe]));
-    if (fullDate) byDatePe.set(fullDate, +evaRaw.pe);
-    const arrPe = [...byDatePe.keys()].filter(d => !cutoff || d <= cutoff).sort().map(d => byDatePe.get(d));
-    if (arrPe.length >= 100) { const c = arrPe[arrPe.length - 1]; evaOut.peLocal = +(arrPe.filter(v => v < c).length / arrPe.length * 100).toFixed(1); }
+    const peDates = [...byDatePe.keys()].filter(d => !cutoff || d <= cutoff).sort();
+    const arrPe = peDates.map(d => byDatePe.get(d));
+    evaOut.peLocal = pctOf(arrPe);
     // 隐含 ROE＝PB/PE（两序列同日对齐）；用于识别「PB 便宜但 ROE 崩」的价值陷阱
-    const roeArr = dates.filter(d => byDatePe.has(d)).map(d => byDate.get(d) / byDatePe.get(d) * 100);
+    const roeDates = dates.filter(d => byDatePe.has(d) && byDate.has(d));
+    const roeArr = roeDates.map(d => byDate.get(d) / byDatePe.get(d) * 100);
     if (roeArr.length >= 100) {
       const c = roeArr[roeArr.length - 1];
       evaOut.roeNow = +c.toFixed(2);
@@ -771,22 +785,30 @@ const out = {
   //   ① 决策主口径＝本地周频序列自算分位（与 _回测.mjs pbPctAt 同公式同序列）→ 实盘与回测严格同源；
   //   ② 蛋卷 API pb_percentile 降为实时校验（厂商日频自算，历史 PB 基期与本地/iFinD 均不同）；
   //   ③ 跨源差 > valuationMaxSpreadPp 或两口径跨档 → 取**较低档**（保守），并在报告并列两值。
-  const pbApi = evaOut.ok ? +(evaOut.pb * 100).toFixed(1) : null;              // 蛋卷厂商口径
-  const pbLocal = evaOut.ok ? (evaOut.pbExpand ?? null) : null;                // 本地序列口径（回测同源）
-  // 本地历史文件 21 个自然日未更新 → 视为过期，退回蛋卷口径（防止分位冻结）
-  // v7.7.1：用 pbFileDate（本地文件末点）判定，不用合并后的 pbLocalDate（否则 API 会把「在期」判假）
+  // v7.12（P0-3）：决策分位**只用文件序列**（pbLocal）；API 当日值（pbApi）与「并入 API 点的分位」
+  // 只作校验列。文件缺失 → 分位视为未取到（降级、不出目标仓），不再静默切到蛋卷厂商口径，
+  // 否则「引擎 vs 回测」又会变成两套口径。
+  const pbApi = evaOut.ok ? +(evaOut.pb * 100).toFixed(1) : null;              // 蛋卷厂商口径（校验列）
+  const pbLocal = evaOut.ok ? (evaOut.pbExpand ?? null) : null;                // 本地文件序列口径（决策·回测同源）
   const pbFreshRef = evaOut.pbFileDate ?? evaOut.pbLocalDate ?? null;
   const pbLocalStale = !!(evaOut.ok && pbFreshRef && ((new Date(today) - new Date(pbFreshRef)) / 864e5 > 21));
-  const pbSrc = (ST.valuationSource === 'danjuan' || pbLocal === null || pbLocalStale) ? 'danjuan' : 'local';
-  const pb = pbSrc === 'danjuan' ? pbApi : pbLocal;
-  const pbE = pbApi;
+  const pbSrc = 'local';
+  const pb = pbLocal;                                                          // 决策分位＝文件序列，唯一来源
+  const pbE = pbLocal;                                                         // 扩张窗口分位＝同一条文件序列
   const pbSpread = (pbApi !== null && pbLocal !== null) ? +Math.abs(pbApi - pbLocal).toFixed(1) : null;
+  // 校验列：API 当日点并入序列后的分位（只用于 drift 告警，不参与决策）
+  const pbDriftPp = evaOut.pbDriftPp ?? null;
+  const pbWithApi = evaOut.pbWithApi ?? null;
+  const pbDriftTh = ST.valuationDriftPp ?? 1;
   // 补做历史日时，API 仍是 T-1（晚于复盘日）→ 与截断后的本地分位不同日，差值不可比，不得触发跨源闸门
   const valConflict = !IS_BACKFILL && pbSpread !== null && pbSpread > (ST.valuationMaxSpreadPp ?? 8);
   const eqBaseA = tierOfPct(pbApi), eqBaseB = tierOfPct(pbLocal);
   let eqBase = tierOfPct(pb);
   if (eqBaseA !== null && eqBaseB !== null && (valConflict || eqBaseA !== eqBaseB)) eqBase = Math.min(eqBaseA, eqBaseB);
   const caliberDiff = eqBaseA !== null && eqBaseB !== null && eqBaseA !== eqBaseB;
+  // v7.12（P0-3）：drift 超阈或「并入 API 点」会跨档 → 显式告警（口径敏感，0.005 PB≈5pp 权益）
+  const driftWarn = !IS_BACKFILL && pbDriftPp !== null
+    && (pbDriftPp > pbDriftTh || tierOfPct(pbWithApi) !== tierOfPct(pbLocal));
 
   const trendCode = ST.trendRef || '510300';
   const refC = refs[trendCode] || {};
@@ -939,8 +961,8 @@ const out = {
   const intradayStructureAct = !!(sPlan.act && Math.abs(wideDevPp) > (IN.structureBandPp ?? 15));
 
   const head = pb === null
-    ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
-    : `PB 分位 ${pb}%（主口径=${pbSrc === 'local' ? '本地序列·回测同源' : '蛋卷 API'}｜交叉校验 蛋卷 ${pbApi ?? '—'}%／本地 ${pbLocal ?? '—'}%${pbLocalStale ? '（本地文件超 21 日未更新→退回蛋卷）' : ''}）${valConflict ? ` ⚠️ 跨源差 ${pbSpread}pp>阈值 ${ST.valuationMaxSpreadPp ?? 8}pp → 取较低档` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? `｜两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal ?? '—'} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pbBold !== null && pbBold < boldBelow ? `，两口径均<${boldBelow}% 底部区不打折` : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
+    ? `PB 分位未取到（本地文件序列不可用${pbLocalStale ? '／已超 21 日未更新' : ''}）→ 不出目标仓（按 §4 降级，只写事实；校验列 蛋卷 ${pbApi ?? '—'}% 仅供参考，不参与决策）`
+    : `PB 分位 ${pb}%（**决策＝本地文件序列·回测同源**${IS_BACKFILL ? '·按复盘日截断' : ''}｜校验列 蛋卷厂商 ${pbApi ?? '—'}%／并入 API 当日点 ${pbWithApi ?? '—'}%${pbDriftPp !== null ? `（drift ${pbDriftPp}pp）` : ''}${pbLocalStale ? ' ⚠️ 本地文件超 21 日未更新→分位可能冻结，须立即跑 _更新估值.mjs（不退回厂商口径，否则与回测不同源）' : ''}）${valConflict ? ` ⚠️ 跨源差 ${pbSpread}pp>阈值 ${ST.valuationMaxSpreadPp ?? 8}pp → 取较低档` : ''}${driftWarn ? ` ⚠️ 口径敏感：API 当日点并入会把分位从 ${pb}% 拉到 ${pbWithApi}%（drift ${pbDriftPp}pp > ${pbDriftTh}pp 或跨档）→ 决策只认文件序列` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? `｜两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal ?? '—'} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pbBold !== null && pbBold < boldBelow ? `，两口径均<${boldBelow}% 底部区不打折` : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
   const tail = eqTarget === null ? '（趋势/估值数据不全，本次不出动作）'
     : (navGate ? ` → **净值含推算（真实 ${navRealCodes.length}/${holdings.length}，推算：${navEstCodes.join('、')}）→ 本日强制不动作、不出金额**（§6 降级）`
       : (!beyond ? ` ≤ 死区 ${db}pp → **不动作**`
@@ -951,6 +973,7 @@ const out = {
   out.strategyTarget = {
     asof: ASOF, backfill: IS_BACKFILL,
     pbPct: pb, pbExpand: pbE, pbApi, pbLocal, pbSpreadPp: pbSpread, valuationSource: pbSrc, valuationConflict: valConflict,
+    pbWithApi, pbDriftPp, pbDriftThreshold: pbDriftTh, valuationDriftWarn: driftWarn,
     pbLocalDate: evaOut.pbLocalDate ?? null, pbLocalStale,
     pePct: evaOut.peLocal ?? null, pbPeDivergence: (pb !== null && evaOut.peLocal != null) ? +(evaOut.peLocal - pb).toFixed(1) : null,
     roeNow: evaOut.roeNow ?? null, roePct: evaOut.roeLocal ?? null,
@@ -987,7 +1010,9 @@ if (!INTRADAY_MODE() && !isCloseSnapshot) L.push('  ⚠️ 本次不是收盘快
 L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜科技上限＝权益 ${(out.techCap * 100).toFixed(0)}%、余量 ${out.techRoom} 元｜两市成交额 ${out.twoVolYi === null ? '未取到' : (out.twoVolYi / 1e4).toFixed(2) + ' 万亿＝' + out.twoVolYi + ' 亿'}（口径＝上证综指+深证综指、不含北交所；仅披露）｜⚠️ E 口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警`);
 if (evaOut.ok) {
   const st0 = out.strategyTarget || {};
-  L.push(`[估值] 沪深300 PB 分位：**决策口径 ${st0.pbPct}%**（${st0.valuationSource === 'local' ? '本地序列·与回测同源' : '蛋卷 API'}）｜交叉校验 蛋卷 ${st0.pbApi}%／本地 ${st0.pbLocal}%（本地序列至 ${st0.pbLocalDate ?? '—'}，${st0.pbLocalStale ? '⚠️ 已过期' : '在期'}）｜${IS_BACKFILL ? '跨源差不适用（API 为 T-1、本地截断到复盘日）' : `跨源差 ${st0.pbSpreadPp ?? '—'}pp`}｜PB ${IS_BACKFILL ? `${evaOut.pbValAsOf ?? '—'}（复盘日序列末点）` : evaOut.pbVal}、PE ${IS_BACKFILL ? '—' : evaOut.peVal}`);
+  L.push(`[估值] 沪深300 PB 分位：**决策口径 ${st0.pbPct}%**（本地文件序列·与回测同源${IS_BACKFILL ? '·按复盘日截断' : ''}）｜校验列 蛋卷厂商 ${st0.pbApi}%／并入 API 当日点 ${st0.pbWithApi ?? '—'}%（drift ${st0.pbDriftPp ?? '—'}pp，阈值 ${st0.pbDriftThreshold}pp，**不参与决策**）｜本地序列至 ${st0.pbLocalDate ?? '—'}（${st0.pbLocalStale ? '⚠️ 已过期' : '在期'}）｜${IS_BACKFILL ? '跨源差不适用（API 为 T-1、本地截断到复盘日）' : `跨源差 ${st0.pbSpreadPp ?? '—'}pp`}｜PB ${IS_BACKFILL ? `${evaOut.pbValAsOf ?? '—'}（复盘日序列末点）` : evaOut.pbVal}、PE ${IS_BACKFILL ? '—' : evaOut.peVal}`);
+  if (st0.valuationDriftWarn) L.push(`  ⚠️ 分位口径敏感：把蛋卷 API 当日点并入序列会把分位从 ${st0.pbPct}% 变成 ${st0.pbWithApi}%（drift ${st0.pbDriftPp}pp）→ 档位按**文件序列**判定；报告须写明「API 当日点仅作校验」`);
+  if (st0.pbLocalStale) L.push(`  ⚠️ 本地估值文件末点 ${st0.pbLocalDate} 已超 21 日 → 分位可能冻结，须立即 \`node _更新估值.mjs\`（不得退回厂商口径：否则实盘与回测不同源）`);
   if (st0.pePct !== null && st0.pePct !== undefined) L.push(`[背离] PE(TTM) 分位 ${st0.pePct}%（本地序列同口径）｜**背离度＝PE 分位−PB 分位＝${st0.pbPeDivergence > 0 ? '+' : ''}${st0.pbPeDivergence}pp**${st0.pbPeDivergence >= 30 ? ' ⚠️ 极端（PB 相对 PE 显著偏「便宜」）' : ''}｜隐含 ROE ${st0.roeNow}%（历史分位 ${st0.roePct}%）${st0.roePct !== null && st0.roePct <= 5 ? ' ⚠️ ROE 处历史底部 → PB 便宜可能来自盈利下滑，非资产打折' : ''}｜**仅提示，不改判据**`);
   if (st0.valuationConflict) L.push(`  ⚠️ 估值跨源差 ${st0.pbSpreadPp}pp > ${CFG.strategy?.valuationMaxSpreadPp ?? 8}pp → 已取**较低档**；报告必须并列两值并写明「跨源分歧」`);
 } else L.push(`[估值] 未获取到（${evaOut.err}）→ 本日不产生动作，报告须写明「估值缺失」并把补取列第一动作`);

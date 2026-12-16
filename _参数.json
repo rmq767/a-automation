@@ -5,6 +5,7 @@
     "pbTiers": [[20, 0.50], [40, 0.45], [60, 0.35], [80, 0.25], [100, 0.15]],
     "valuationSource": "local",
     "valuationMaxSpreadPp": 8,
+    "valuationDriftPp": 1,
     "trendRef": "510300",
     "trendMa": 200,
     "trendOffFactor": 0.55,
