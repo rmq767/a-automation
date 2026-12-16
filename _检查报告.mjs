@@ -119,6 +119,11 @@ else {
     && !raw.includes(String(v)));
   if (miss.length === 0) ok('E/TOT/Tech 与引擎一致', `E ${calc.E}｜TOT ${calc.TOT}｜Tech ${calc.Tech}`);
   else bad('E/TOT/Tech 与引擎一致', `报告未出现：${miss.map(([k, v]) => k + '=' + v).join('、')}（引擎 .tmp_calc.json，可能用了旧数或手算）`);
+  // v7.12（P0-1）：引擎判「净值含推算」时，报告不得把「5/5 取到」当结论，必须明写「净值含推算」
+  if (calc.navEstimated) {
+    if (/净值含推算|含推算/.test(raw)) ok('净值推算已披露', `真实 ${calc.navRealCount}/${Object.keys(calc.V).length}，推算：${(calc.navEstimatedCodes || []).join('、')}`);
+    else bad('净值推算已披露', `calc.navEstimated=true（真实 ${calc.navRealCount}/${Object.keys(calc.V).length}），报告未写「净值含推算」`);
+  }
 }
 
 // ---------- 8. 操作卡赎回行的金额单元格不得为负 ----------

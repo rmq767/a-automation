@@ -140,9 +140,10 @@ else {
 
       // 死区与动作
       const beyond = Math.abs(st.gapPp) > (ST.deadbandPp ?? 5);
-      const expectAct = beyond && !st.singleTooSmall;
-      if (!!st.actNow === !!expectAct) ok('动作判定 = 越死区 ∧ 单笔≥100', `gap ${st.gapPp}pp｜单笔 ${st.singleTrade} 元｜act=${st.actNow}`);
-      else bad('动作判定 = 越死区 ∧ 单笔≥100', `act=${st.actNow}，按规则应为 ${expectAct}`);
+      // v7.12（P0-1）：净值含推算 → 强制不动作，动作判定的期望值同步加上 !navGate
+      const expectAct = beyond && !st.singleTooSmall && !st.navGate;
+      if (!!st.actNow === !!expectAct) ok('动作判定 = 越死区 ∧ 单笔≥100 ∧ 净值真实', `gap ${st.gapPp}pp｜单笔 ${st.singleTrade} 元｜净值闸门=${st.navGate ? '含推算→阻断' : '通过'}｜act=${st.actNow}`);
+      else bad('动作判定 = 越死区 ∧ 单笔≥100 ∧ 净值真实', `act=${st.actNow}，按规则应为 ${expectAct}`);
 
       // 单笔 = floor(|缺口|×50%/100)×100
       const expSingle = Math.floor(Math.abs(st.needYuan) * (ST.maxSingleTradeOfGap ?? 0.5) / 100) * 100;
@@ -185,6 +186,22 @@ else {
     // 买入/卖出腿互斥
     if (st.buyPlan && st.sellPlan) bad('买/卖腿互斥', '同时给出买入与卖出计划');
     else ok('买/卖腿互斥', st.buyPlan ? '仅买入腿' : (st.sellPlan ? '仅卖出腿' : '均无（死区内）'));
+
+    // ---------- v7.12（P0-1）：navOK 语义 + 净值含推算强制不动作 ----------
+    const Vn = Object.keys(calc.V).length;
+    const allRealV = Object.values(calc.V).every(v => v.isReal && !v.error);
+    if (!!calc.navOK === allRealV) ok('navOK 只认当日真实净值', `navOK=${calc.navOK}｜真实 ${calc.navRealCount}/${Vn}｜推算：${(calc.navEstimatedCodes || []).join('、') || '无'}`);
+    else bad('navOK 只认当日真实净值', `navOK=${calc.navOK}，但全部 isReal=${allRealV}（navOK 必须与 isReal 全真等价）`);
+    if (!!calc.navEstimated !== !allRealV) bad('navEstimated 与 isReal 一致', `navEstimated=${calc.navEstimated}，isReal 全真=${allRealV}`);
+    else ok('navEstimated 与 isReal 一致', `navEstimated=${!!calc.navEstimated}｜真实 ${calc.navRealCount}/${Vn}`);
+    if (calc.navEstimated) {
+      const bads = [];
+      if (st.actNow) bads.push('actNow=true');
+      if (st.sellPlan && st.sellPlan.amt) bads.push(`sellPlan.amt=${st.sellPlan.amt}`);
+      if (st.structureAct) bads.push('structureAct=true');
+      if (bads.length) bad('净值含推算强制不动作', `navEstimated=true 但仍产出动作：${bads.join('、')}`);
+      else ok('净值含推算强制不动作', `真实 ${calc.navRealCount}/${Vn} → actNow=false、卖出腿不出金额、结构不换仓`);
+    } else ok('净值含推算强制不动作', '本日净值全部为真实值，闸门未触发');
 
     // 结构换仓方向与偏离一致
     if (st.structureAct) {

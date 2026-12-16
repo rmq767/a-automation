@@ -428,7 +428,16 @@ for (const h of holdings) {
   const clean = rows.filter(x => x.FSRQ).sort((a, b) => a.FSRQ < b.FSRQ ? 1 : -1);
   funds[h.code] = { latest: clean[0] || null, seq: clean.slice().reverse(), n: clean.length, pageFails };
 }
-const navOK = holdings.every(h => funds[h.code].latest);
+// v7.12（2026-12-16 审计 P0-1）：navOK 语义修正。原 `every(h => funds[h.code].latest)` 只判「有净值行」，
+// 净值全是 T-1 ＋ β 推算时仍报「5/5 全部取到」并照算金额。现改为**只认当日真实净值**：
+// 判定用的净值行必须与 §7 现值基准行完全同源（补做取 seq 中 ≤ ASOF 的最后一条，否则取 latest），且 FSRQ = ASOF。
+const navRowOf = h => {
+  const f = funds[h.code];
+  return IS_BACKFILL ? (f.seq.filter(x => x.FSRQ <= ASOF).pop() || f.latest) : f.latest;
+};
+const navRealCodes = holdings.filter(h => { const r = navRowOf(h); return !!r && r.FSRQ === ASOF; }).map(h => h.code);
+const navEstCodes = holdings.filter(h => !navRealCodes.includes(h.code)).map(h => h.code);
+const navOK = navEstCodes.length === 0;   // 仅「全部为当日真实净值」时为 true
 const reg = {};
 for (const h of holdings) {
   const s = '1.' + refOf[h.code], pairs = [];
@@ -456,7 +465,8 @@ for (const h of holdings) {
   const emRef = '1.' + refOf[h.code], s = snap[emRef.split('.')[1]];
   // v7.8.2：补做历史日时，基准净值必须取「复盘日已发布的真实净值」（seq 中 ≤ ASOF 的最后一条），
   // 不能拿运行日最新净值反推——否则 P 日净值已发布时也被 β 推算覆盖，E 变成估算值。
-  const navRow = IS_BACKFILL ? (f.seq.filter(x => x.FSRQ <= ASOF).pop() || f.latest) : f.latest;
+  // v7.12：与 navOK 判定共用同一个解析器，杜绝「navOK 判的行」与「实际用的行」不一致。
+  const navRow = navRowOf(h);
   const base = +navRow.DWJZ;
   // v7.8：参照涨跌按复盘日取——今日用实时 f3；补做历史日用该日已收盘的参照涨跌（refPct），
   // 否则会拿运行日 T 的涨跌去推算 P 日净值，E 变成「T 日估算值」而非「P 日真实值」。
@@ -731,6 +741,10 @@ if (!evaRaw || !Number.isFinite(+evaRaw.pb_percentile) || !Number.isFinite(+evaR
 const out = {
   clock: { start: hhmmss(new Date(T0)), landed: hhmmss(), fetchSec: +((Date.now() - T0) / 1000).toFixed(1), todayKlineDate: today, asof: ASOF, backfill: IS_BACKFILL, snapshotTs: snap['510300']?.f124 ? new Date(snap['510300'].f124 * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : null },
   source: src, boardOK, navOK,
+  // v7.12（P0-1）：navEstimated 单出标记——true 表示「至少一只用 β 推算净值」，此时本日强制不动作
+  navEstimated: navEstCodes.length > 0,
+  navRealCount: navRealCodes.length,
+  navRealCodes, navEstimatedCodes: navEstCodes,
   twoVolYi: twoVol ? +(twoVol / 1e8).toFixed(1) : null,
   idx: { sh: snap['000001'], szc: snap['399106'], hs300: snap['000300'], kc50: snap['000688'] },
   V, E: +E.toFixed(2), Elo: +Elo.toFixed(2), Ehi: +Ehi.toFixed(2), Tech: +Tech.toFixed(2), TOT: +TOT.toFixed(2), CASH, BULLET_CAP,
@@ -822,7 +836,9 @@ const out = {
   const single = needYuan === null ? null : Math.floor(Math.abs(needYuan) * (ST.maxSingleTradeOfGap ?? 0.5) / 100) * 100;
   // v7.8.1 边界：缺口只有几十元时 floor 会把单笔压成 0，摘要却仍写「买入 X 元（单笔 ≤0 元）」——判为不动作
   const singleTooSmall = single !== null && single < 100;
-  const act = !!(beyond && isRecheckDay === true && !singleTooSmall);
+  // v7.12（P0-1）：净值含推算 → 强制不动作（§6「净值全部未出：当次不动作」的机器化）
+  const navGate = !navOK;
+  const act = !!(beyond && isRecheckDay === true && !singleTooSmall && !navGate);
   const wideCur = E - Tech, techCur = Tech;
   const wideTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * wideShare).toFixed(0);
   const techTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * techShare).toFixed(0);
@@ -841,14 +857,16 @@ const out = {
     const okOf = c => !!(V[c] && /开放申购/.test(String(V[c].sgzt || '')));
     const blkOf = c => blocked.some(x => String(x).startsWith(c));
     const pick = (!okOf(first) || blkOf(first)) ? alt : first;
+    const baseNote = !okOf(first) ? `${first} 非「开放申购」→ 顺延次选 ${alt}`
+      : (blkOf(first) ? `${first} 申购 5 日间隔未满 → 顺延次选 ${alt}` : `按 §1.2 优先序买 ${first}`);
     return {
       leg: buyLeg, legName: buyLeg === 'wide' ? '宽基' : '科技',
       firstCode: first, firstOk: okOf(first), firstBlocked: blkOf(first),
       altCode: alt, altOk: okOf(alt), altBlocked: blkOf(alt),
       pickCode: pick, pickName: V[pick]?.name ?? null,
       pickOk: okOf(pick) && !blkOf(pick),
-      note: !okOf(first) ? `${first} 非「开放申购」→ 顺延次选 ${alt}`
-        : (blkOf(first) ? `${first} 申购 5 日间隔未满 → 顺延次选 ${alt}` : `按 §1.2 优先序买 ${first}`)
+      navGate,
+      note: navGate ? `⚠️ 净值含推算（真实 ${navRealCodes.length}/${holdings.length}）→ 本日不买入、不出金额｜${baseNote}` : baseNote
     };
   })();
 
@@ -865,10 +883,17 @@ const out = {
     // 金额 = min(单笔上限, 该基金现值)；份数 = 金额 ÷ 推算净值（向下取整）
     const amt = Math.min(single, Math.floor(V[pick].val / 100) * 100);
     const shares = V[pick].est > 0 ? Math.floor(amt / V[pick].est) : null;
+    const baseNote = `按 §1.2 卖出顺位卖 ${pick}；赎回不受 5 日间隔限制，但须「上一笔已回报确认」＋「S ≤ 成熟份额 M」（见 持仓成本表.md）＋单笔 ≤ 现值 40%`;
+    // v7.12（P0-1）：净值含推算时不得「金额照算」——标的可备查，金额/份数一律不出
+    if (navGate) return {
+      leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技',
+      sellCode: pick, sellName: V[pick].name, amt: null, shares: null, est: V[pick].est, navGate,
+      note: `⚠️ 净值含推算（真实 ${navRealCodes.length}/${holdings.length}）→ 本日不卖出、不出金额｜${baseNote}`
+    };
     return {
       leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技',
-      sellCode: pick, sellName: V[pick].name, amt, shares, est: V[pick].est,
-      note: `按 §1.2 卖出顺位卖 ${pick}；赎回不受 5 日间隔限制，但须「上一笔已回报确认」＋「S ≤ 成熟份额 M」（见 持仓成本表.md）＋单笔 ≤ 现值 40%`
+      sellCode: pick, sellName: V[pick].name, amt, shares, est: V[pick].est, navGate,
+      note: baseNote
     };
   })();
 
@@ -887,10 +912,12 @@ const out = {
     const buyCode = sellWide ? '011609' : '002987';
     const buyOk = !!(V[buyCode] && /开放申购/.test(String(V[buyCode].sgzt || '')));
     const gapBlocked = blocked.some(x => String(x).startsWith(buyCode));
-    const act = amt >= 100 && buyOk && !gapBlocked;
+    // v7.12（P0-1）：净值含推算 → 结构换仓同样不得执行（同 §6 降级）
+    const act = amt >= 100 && buyOk && !gapBlocked && !navGate;
     return {
       act, amt, sellCode, sellName: V[sellCode]?.name ?? null, buyCode, buyName: V[buyCode]?.name ?? null, buyOk, gapBlocked,
-      reason: !buyOk ? `${buyCode} 非「开放申购」` : (gapBlocked ? `${buyCode} 申购 5 日间隔未满` : `宽基${sellWide ? '超配' : '低配'} ${wideDevPp}pp → 卖 ${sellCode}、买 ${buyCode}`)
+      reason: navGate ? `净值含推算（真实 ${navRealCodes.length}/${holdings.length}）→ 本日不换仓`
+        : (!buyOk ? `${buyCode} 非「开放申购」` : (gapBlocked ? `${buyCode} 申购 5 日间隔未满` : `宽基${sellWide ? '超配' : '低配'} ${wideDevPp}pp → 卖 ${sellCode}、买 ${buyCode}`))
     };
   })();
 
@@ -915,11 +942,12 @@ const out = {
     ? 'PB 分位未取到 → 不出目标仓（按 §4 降级，只写事实）'
     : `PB 分位 ${pb}%（主口径=${pbSrc === 'local' ? '本地序列·回测同源' : '蛋卷 API'}｜交叉校验 蛋卷 ${pbApi ?? '—'}%／本地 ${pbLocal ?? '—'}%${pbLocalStale ? '（本地文件超 21 日未更新→退回蛋卷）' : ''}）${valConflict ? ` ⚠️ 跨源差 ${pbSpread}pp>阈值 ${ST.valuationMaxSpreadPp ?? 8}pp → 取较低档` : ''} → 档位 ${(eqBase * 100).toFixed(0)}%${caliberDiff ? `｜两口径跨档（${(eqBaseA * 100).toFixed(0)}%／${(eqBaseB * 100).toFixed(0)}%）→ 取较低档` : ''}｜${trendCode} ${px} vs MA${maN} ${maVal ?? '—'} → 趋势${!trendKnown ? '数据缺失' : (trendOn ? '开（系数 1.0）' : `关（×${damp}${pbBold !== null && pbBold < boldBelow ? `，两口径均<${boldBelow}% 底部区不打折` : ''}）`)}${eqTarget === null ? '' : ` → **目标权益 ${eqTarget}%**｜实际 ${curPct}%｜差 ${gapPp > 0 ? '+' : ''}${gapPp}pp`}`;
   const tail = eqTarget === null ? '（趋势/估值数据不全，本次不出动作）'
-    : (!beyond ? ` ≤ 死区 ${db}pp → **不动作**`
-      : (singleTooSmall ? ` ＞ 死区 ${db}pp，但缺口折算的单笔不足 100 元 → **不动作（金额过小）**`
-        : (isRecheckDay === null ? ` ＞ 死区 ${db}pp，但复核日无法判断（日K不足）→ 只记录、不动作`
-          : (isRecheckDay === false ? ` ＞ 死区 ${db}pp，但**今天是第 ${nSince}/${every} 个交易日＝非复核日 → 只记录、不动作**（还需 ${nextInDays} 个交易日）`
-            : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${single} 元）**`))));
+    : (navGate ? ` → **净值含推算（真实 ${navRealCodes.length}/${holdings.length}，推算：${navEstCodes.join('、')}）→ 本日强制不动作、不出金额**（§6 降级）`
+      : (!beyond ? ` ≤ 死区 ${db}pp → **不动作**`
+        : (singleTooSmall ? ` ＞ 死区 ${db}pp，但缺口折算的单笔不足 100 元 → **不动作（金额过小）**`
+          : (isRecheckDay === null ? ` ＞ 死区 ${db}pp，但复核日无法判断（日K不足）→ 只记录、不动作`
+            : (isRecheckDay === false ? ` ＞ 死区 ${db}pp，但**今天是第 ${nSince}/${every} 个交易日＝非复核日 → 只记录、不动作**（还需 ${nextInDays} 个交易日）`
+              : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${single} 元）**`)))));
   out.strategyTarget = {
     asof: ASOF, backfill: IS_BACKFILL,
     pbPct: pb, pbExpand: pbE, pbApi, pbLocal, pbSpreadPp: pbSpread, valuationSource: pbSrc, valuationConflict: valConflict,
@@ -929,6 +957,7 @@ const out = {
     tierThreshold: eqBase === null ? null : +(eqBase * 100).toFixed(0), eqBasePct: eqBase === null ? null : +(eqBase * 100).toFixed(0),
     trendRef: trendCode, trendMa: maN, trendOn, trendPrice: px, trendMaVal: maVal, trendOffFactor: damp,
     eqTargetPct: eqTarget, curEqPct: curPct, gapPp, deadbandPp: db, actNow: act, needYuan, singleTrade: single, singleTooSmall,
+    navGate, navOK, navRealCount: navRealCodes.length, navEstimatedCodes: navEstCodes,
     wideTargetYuan: wideTarget, techTargetYuan: techTarget, wideCurYuan: +wideCur.toFixed(0), techCurYuan: +techCur.toFixed(0), wideDevPp,
     eqLowPct, eqHighPct, robustGapPp, ciPass, intradayAct, intradaySingle,
     intradayBufferPp: iBuf, intradaySizeFactor: IN.sizeFactor ?? 0.5,
@@ -945,10 +974,11 @@ fs.writeFileSync(DIR + '.tmp_raw.json', JSON.stringify(R));
 
 // ---------- 9. 人读摘要（报告可直接引用；时间预算超标自动告警）----------
 const L = [];
-L.push(`[引擎] ${out.clock.start} 启动 → ${out.clock.landed} 落盘，取数 ${out.clock.fetchSec}s（${keys.length} 项并行）｜数据源 行情=${src.quote} 日K=${src.kline} 板块f62=${boardOK ? '东财OK' : '未获取到（仅展示，不入判据）'}｜净值 ${navOK ? '5/5 全部取到' : '有缺失→现值用上一交易日真实净值并标注'}`);
+L.push(`[引擎] ${out.clock.start} 启动 → ${out.clock.landed} 落盘，取数 ${out.clock.fetchSec}s（${keys.length} 项并行）｜数据源 行情=${src.quote} 日K=${src.kline} 板块f62=${boardOK ? '东财OK' : '未获取到（仅展示，不入判据）'}｜净值 ${navOK ? `${holdings.length}/${holdings.length} 当日真实净值（FSRQ=${ASOF}）` : `**含推算**（真实 ${navRealCodes.length}/${holdings.length}：${navRealCodes.join('、') || '无'}；推算 ${navEstCodes.length} 只：${navEstCodes.join('、')}）`}`);
 if (src.quote.indexOf('腾讯') > -1) L.push('  ⚠️ 行情走腾讯备用源：量比已由腾讯日K自算（近似口径、标注来源）；两市成交额口径需标注「腾讯备用源，实时性未与东财交叉验证」');
 if (!boardOK) L.push('  ⚠️ 板块 f62 未获取到 → 只影响第 4 章展示（v6.0 资金流不入判据），报告写「板块资金流未获取到」即可');
-if (!navOK) L.push('  ⚠️ 有基金真实净值未取到 → 现值改用上一交易日真实净值并标注「基准净值滞后」，**本轮不出金额**，把补取列第一动作');
+// v7.12（P0-1）：净值含推算 → 显式写明「推算」，且本轮强制不动作；标题行不得再写「5/5 全部取到」
+if (!navOK) L.push(`  ⚠️ 净值含推算（推算 ${navEstCodes.length}/${holdings.length} 只：${navEstCodes.join('、')}；基准为上一交易日真实净值＋β 推算）→ **本日强制不动作、不出金额**，报告降级表必须写「净值含推算」并注明各只 FSRQ，把「补取 ${ASOF} 真实净值并重算」列第一动作`);
 if (!INTRADAY_MODE() && !isCloseSnapshot) L.push('  ⚠️ 本次不是收盘快照（快照 <14:57 或日期≠today）→ 两市成交额与 f62 收盘档**未落库**（防半日数据污染）；要补收盘数据请在 15:00 后重跑');
 L.push(`[仓位] E ${out.E}｜Tech ${out.Tech}（${out.techPct}%）｜TOT ${out.TOT}｜权益占比 ${out.eqPct}%｜科技上限＝权益 ${(out.techCap * 100).toFixed(0)}%、余量 ${out.techRoom} 元｜两市成交额 ${out.twoVolYi === null ? '未取到' : (out.twoVolYi / 1e4).toFixed(2) + ' 万亿＝' + out.twoVolYi + ' 亿'}（口径＝上证综指+深证综指、不含北交所；仅披露）｜⚠️ E 口径＝档案第一节份额；若第一节尚未扣减已提交赎回，E/Tech/占比/40%上限全部偏高 → 见下方「近 3 日待确认」告警`);
 if (evaOut.ok) {
@@ -968,7 +998,7 @@ if (out.strategyTarget.eqTargetPct !== null) {
   }
   if (st.sellPlan) {
     const sp = st.sellPlan;
-    L.push(`[卖出腿] ${st.actNow ? '**本日需执行**' : '本日不动作（差额未越死区，仅备查）'}｜超出在**${sp.legName}**腿｜${sp.sellCode ? `**照此赎回：${sp.sellName}（${sp.sellCode}）${sp.amt} 元 ≈ ${sp.shares} 份**（份额按估算净值，下单日以真实净值确认）` : '无可卖标的'}｜${sp.note}`);
+    L.push(`[卖出腿] ${st.actNow ? '**本日需执行**' : '本日不动作（差额未越死区，仅备查）'}｜超出在**${sp.legName}**腿｜${(sp.sellCode && sp.amt > 0) ? `**照此赎回：${sp.sellName}（${sp.sellCode}）${sp.amt} 元 ≈ ${sp.shares} 份**（份额按估算净值，下单日以真实净值确认）` : (sp.sellCode ? `${sp.sellName}（${sp.sellCode}）**本日不出金额**` : '无可卖标的')}｜${sp.note}`);
   }
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
