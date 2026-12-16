@@ -880,7 +880,7 @@ const out = {
   const singleTooSmall = single !== null && single < 100;
   // v7.12（P0-1）：净值含推算 → 强制不动作（§6「净值全部未出：当次不动作」的机器化）
   const navGate = !navOK;
-  const act = !!(beyond && isRecheckDay === true && !singleTooSmall && !navGate);
+  let act = !!(beyond && isRecheckDay === true && !singleTooSmall && !navGate);
   const wideCur = E - Tech, techCur = Tech;
   const wideTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * wideShare).toFixed(0);
   const techTarget = eqTargetFrac === null ? null : +(eqTargetFrac * TOT * techShare).toFixed(0);
@@ -953,6 +953,11 @@ const out = {
     };
   })();
 
+  // v7.12（P0-4）：卖出方向若无「可卖标的/可卖额度」，本日不得执行——否则摘要写「卖出 X 元」而操作卡写
+  // 「无可卖标的」，属于「指令与执行不一致」。缺口卖出腿是唯一执行路径，缺它即判不动作。
+  const sellVeto = !!(act && gapPp < 0 && !(sellPlan && sellPlan.sellCode && sellPlan.amt > 0));
+  if (sellVeto) act = false;
+
   // 结构等额换仓（v6.1，2026-11-30 专家裁决）：60/40 是设计约束，长期不对冲等于没有结构。
   // v6.3（2026-12-01）：复核日闸门取消后，偏离 > structureBandPp 即做一笔**等额**换仓（不改总仓、不改 E*、C 类份额成熟 → F=0），
   // 单笔 ≤ min(偏离金额一半, structureMaxPerCheck)，买入腿须「开放申购」且未撞 5 日申购间隔。
@@ -997,19 +1002,30 @@ const out = {
   // 原来代码与自检都没有这条约束：缺口卖出（单笔≤缺口50%）＋结构换仓（≤5000）可同日叠加到远超 10% E。
   const SELL_CAP_PCT = 0.10;
   const sellCapYuan = Math.floor(E * SELL_CAP_PCT / 100) * 100;
-  const gapSellAmt = (act && sellPlan && sellPlan.amt > 0) ? sellPlan.amt : 0;
-  const sellTotalBefore = gapSellAmt + (sPlan.act ? sPlan.amt : 0);
+  let gapSellAmt = (act && sellPlan && sellPlan.amt > 0) ? sellPlan.amt : 0;
   let sellCapTrimmed = 0;
-  if (gapSellAmt > 0 && sPlan.act && sellTotalBefore > sellCapYuan) {
+  if (gapSellAmt > 0 && sPlan.act) {
+    // ① 缺口腿本身已超上限 → 先截缺口腿（护栏优先于「单笔 ≤ 缺口 50%」）
+    if (gapSellAmt > sellCapYuan) {
+      const from = gapSellAmt;
+      gapSellAmt = sellCapYuan;
+      sellCapTrimmed += from - sellCapYuan;
+      sellPlan.amt = gapSellAmt;
+      sellPlan.shares = Math.floor(gapSellAmt / sellPlan.est);
+      sellPlan.note += `；⚠️ 与结构换仓同日：当日卖出合计 ≤10% E（${sellCapYuan} 元）→ 本笔由 ${from} 元截断至 ${gapSellAmt} 元`;
+    }
+    // ② 剩余额度给结构腿，不足 100 元则不执行（护栏是硬约束，不能靠「截结构」绕开）
     const room = Math.max(0, Math.floor((sellCapYuan - gapSellAmt) / 100) * 100);
-    sellCapTrimmed = sPlan.amt - room;
-    if (room >= 100) {
+    if (sPlan.amt > room) {
       const from = sPlan.amt;
-      sPlan.amt = room;
-      sPlan.reason += `；⚠️ 与缺口卖出同日：合计卖出 ≤10% E（${sellCapYuan} 元）→ 结构腿由 ${from} 元截断至 ${room} 元`;
-    } else {
-      sPlan.amt = 0; sPlan.act = false;
-      sPlan.reason += `；⚠️ 与缺口卖出同日且当日卖出已达 10% E 上限（${sellCapYuan} 元）→ 结构腿不执行（原 ${sellCapTrimmed + room} 元被截）`;
+      sellCapTrimmed += from - room;
+      if (room >= 100) {
+        sPlan.amt = room;
+        sPlan.reason += `；⚠️ 与缺口卖出同日：合计卖出 ≤10% E（${sellCapYuan} 元）→ 结构腿由 ${from} 元截断至 ${room} 元`;
+      } else {
+        sPlan.amt = 0; sPlan.act = false;
+        sPlan.reason += `；⚠️ 与缺口卖出同日且当日卖出额度已用满（10% E＝${sellCapYuan} 元）→ 结构腿不执行（原 ${from} 元被截）`;
+      }
     }
   }
   const sellTotalAmt = gapSellAmt + (sPlan.act ? sPlan.amt : 0);
@@ -1028,7 +1044,10 @@ const out = {
   const intradayAct = !!(act && ciPass && (gapPp < 0 || extremeRefs.length === 0));
   const robustE = gapPp === null ? null : (gapPp > 0 ? Ehi : Elo);
   const robustNeed = (eqTarget === null || robustE === null) ? null : +((eqTarget / 100) * TOT - robustE).toFixed(0);
-  const intradaySingle = robustNeed === null ? null : Math.floor(Math.abs(robustNeed) * (ST.maxSingleTradeOfGap ?? 0.5) * (IN.sizeFactor ?? 0.5) / 100) * 100;
+  const intradaySingleRaw = robustNeed === null ? null : Math.floor(Math.abs(robustNeed) * (ST.maxSingleTradeOfGap ?? 0.5) * (IN.sizeFactor ?? 0.5) / 100) * 100;
+  // v7.12（P0-4）：盘中「提前卖出」的金额同样是卖出指令，必须受卖出腿约束（可卖份额／现值 40%／10% E 截断）
+  const intradaySingle = (intradaySingleRaw === null || gapPp === null || gapPp >= 0) ? intradaySingleRaw
+    : (sellPlan && sellPlan.amt > 0 ? Math.min(intradaySingleRaw, sellPlan.amt) : null);
   const intradayStructureAct = !!(sPlan.act && Math.abs(wideDevPp) > (IN.structureBandPp ?? 15));
 
   const head = pb === null
@@ -1040,7 +1059,8 @@ const out = {
         : (singleTooSmall ? ` ＞ 死区 ${db}pp，但缺口折算的单笔不足 100 元 → **不动作（金额过小）**`
           : (isRecheckDay === null ? ` ＞ 死区 ${db}pp，但复核日无法判断（日K不足）→ 只记录、不动作`
             : (isRecheckDay === false ? ` ＞ 死区 ${db}pp，但**今天是第 ${nSince}/${every} 个交易日＝非复核日 → 只记录、不动作**（还需 ${nextInDays} 个交易日）`
-              : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${single} 元）**`)))));
+              : (sellVeto ? ` ＞ 死区 ${db}pp 且在复核日，但**卖出腿无可用标的/可卖份额不足（${sellPlan?.note ?? '无可卖标的'}）→ 只记录、不动作**`
+                : ` ＞ 死区 ${db}pp 且在复核日 → **${gapPp > 0 ? '买入' : '卖出'} ${Math.abs(needYuan)} 元（本次单笔 ≤${(gapPp < 0 && sellPlan && sellPlan.amt > 0) ? sellPlan.amt : single} 元${(gapPp < 0 && sellPlan && sellPlan.amt > 0 && sellPlan.amt !== single) ? `，已按可卖份额/现值 40%/10% E 约束下调` : ''}）**`))))));
   out.strategyTarget = {
     asof: ASOF, backfill: IS_BACKFILL,
     pbPct: pb, pbExpand: pbE, pbApi, pbLocal, pbSpreadPp: pbSpread, valuationSource: pbSrc, valuationConflict: valConflict,
