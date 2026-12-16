@@ -223,6 +223,72 @@ else {
       else bad('结构换仓单笔上限', `${st.structureAmt} > ${ST.structureMaxPerCheck}`);
     }
 
+    // ---------- v7.12（P0-4）：卖出腿约束（可卖份额 / 40% 现值 / 两腿合计 ≤10% E） ----------
+    // 可卖（成熟）份额独立从 持仓成本表.md 解析（与引擎同一规则的独立复算，防止引擎解析错）
+    const matureMap = (() => {
+      const out = {};
+      try {
+        const arch = fs.readFileSync(DIR + '持仓档案.md', 'utf8');
+        const sh = {};
+        for (const ln of arch.split('\n')) {
+          const m = ln.match(/^\|\s*([^|]+?)\s*\|\s*(\d{6})\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|\s*([\d.]+)\s*\|/);
+          if (m) sh[m[2]] = +m[5];
+        }
+        for (const ln of fs.readFileSync(DIR + '持仓成本表.md', 'utf8').split('\n')) {
+          const c = ln.split('|').map(x => x.trim());
+          if (c.length < 13 || !/^\d{6}$/.test(c[1])) continue;
+          const cell = (c[11] || '').replace(/\*/g, '').trim();
+          const m = cell.match(/^([\d,]+(?:\.\d+)?)\s*份/);
+          out[c[1]] = m ? +m[1].replace(/,/g, '') : (/全部/.test(cell) && sh[c[1]] !== undefined ? sh[c[1]] : null);
+        }
+      } catch (e) { /* 文件缺失 → 空表 */ }
+      return out;
+    })();
+    const sp = st.sellPlan;
+    if (!sp || !sp.sellCode) ok('卖出腿标的可校验', sp ? `本日不卖（${sp.note}）` : '本日无卖出腿');
+    else if (sp.amt == null) {
+      const mv = matureMap[sp.sellCode];
+      if (sp.matureShares !== undefined && sp.matureShares !== mv) bad('卖出腿可卖份额口径一致', `calc ${sp.matureShares} ≠ 复算 ${mv}`);
+      else ok('卖出腿约束（本日不出金额）', `${sp.sellCode} 可卖 ${mv ?? '未能校验'} 份｜amt=null（净值推算/无可卖/约束后<100）`);
+    } else {
+      const vv = calc.V[sp.sellCode] || {};
+      const mv = matureMap[sp.sellCode];
+      const cap40 = (vv.val || 0) * (ST.singleFundCapOfVal ?? 0.4);
+      const errs = [];
+      if (!vv.val) errs.push('标的不存在或无现值');
+      if (mv === null || mv === undefined) errs.push('可卖份额未能校验');
+      else if (sp.matureShares !== mv) errs.push(`calc 可卖 ${sp.matureShares} ≠ 复算 ${mv}`);
+      if (sp.shares > (mv ?? 0) + 1e-9) errs.push(`份数 ${sp.shares} > 可卖 ${mv}`);
+      if (sp.amt > cap40 + 0.5) errs.push(`金额 ${sp.amt} > 现值40% ${cap40.toFixed(0)}`);
+      if (sp.cap40 !== undefined && Math.abs(sp.cap40 - Math.floor(cap40 / 100) * 100) > 0.5) errs.push(`calc.cap40 ${sp.cap40} ≠ 复算`);
+      if (sp.amt > (vv.est || 0) * (mv ?? 0) + 0.5) errs.push('金额 > 可卖份额×净值');
+      if (errs.length) bad('卖出腿约束（可卖量 ∧ ≤现值40%）', errs.join('；'));
+      else ok('卖出腿约束（可卖量 ∧ ≤现值40%）', `${sp.sellCode} ${sp.amt} 元 ≈ ${sp.shares} 份 ≤ 可卖 ${mv} 份 ≤ 现值40% ${cap40.toFixed(0)} 元`);
+    }
+    // 结构腿卖出同样要过「可卖量 + 40% 现值」
+    if (st.structureAct) {
+      const mv = matureMap[st.structureSellCode];
+      const vv = calc.V[st.structureSellCode] || {};
+      const cap40 = (vv.val || 0) * (ST.singleFundCapOfVal ?? 0.4);
+      const errs = [];
+      if (!vv.val) errs.push('标的不存在或无现值');
+      if (mv === null || mv === undefined || !(mv > 0)) errs.push(`可卖份额不可用（${mv}）`);
+      if (st.structureSellSharesNeed !== null && st.structureSellSharesNeed > (mv ?? 0) + 1e-9) errs.push(`需卖 ${st.structureSellSharesNeed} 份 > 可卖 ${mv}`);
+      if (st.structureAmt > cap40 + 0.5) errs.push(`金额 ${st.structureAmt} > 现值40% ${cap40.toFixed(0)}`);
+      if (errs.length) bad('结构腿卖出约束', errs.join('；'));
+      else ok('结构腿卖出约束', `${st.structureSellCode} ${st.structureAmt} 元 ≤ 可卖 ${mv} 份／现值40% ${cap40.toFixed(0)} 元`);
+    }
+    // 两腿合计 ≤ 10% E
+    if (st.sellCapYuan === undefined) warn('两腿卖出合计 ≤10% E', '旧版 calc 无 sellCapYuan → 跳过');
+    else {
+      const exp = Math.floor(calc.E * 0.10 / 100) * 100;
+      const total = (st.gapSellAmt || 0) + (st.structureSellAmt || 0);
+      if (st.sellCapYuan !== exp) bad('两腿卖出合计 ≤10% E', `calc 上限 ${st.sellCapYuan} ≠ 复算 floor(E×10%)=${exp}`);
+      else if (total > st.sellCapYuan + 0.5) bad('两腿卖出合计 ≤10% E', `缺口 ${st.gapSellAmt}＋结构 ${st.structureSellAmt}＝${total} > 上限 ${st.sellCapYuan}`);
+      else if (Math.abs((st.sellTotalAmt ?? -1) - total) > 0.5) bad('两腿卖出合计 ≤10% E', `calc.sellTotalAmt ${st.sellTotalAmt} ≠ 复算 ${total}`);
+      else ok('两腿卖出合计 ≤10% E', `缺口 ${st.gapSellAmt}＋结构 ${st.structureSellAmt}＝${total} ≤ 上限 ${st.sellCapYuan}${st.sellCapTrimmed ? `（已截 ${st.sellCapTrimmed}）` : ''}`);
+    }
+
     // 权益硬顶（目标层）
     if (st.eqTargetPct !== null && st.eqTargetPct > (ST.equityHardCapPct ?? 50) + 1e-9) bad('目标权益不超硬顶', `${st.eqTargetPct}% > ${ST.equityHardCapPct}%`);
     else ok('目标权益不超硬顶', `${st.eqTargetPct}% ≤ ${ST.equityHardCapPct}%`);

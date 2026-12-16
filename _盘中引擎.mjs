@@ -438,6 +438,26 @@ const navRowOf = h => {
 const navRealCodes = holdings.filter(h => { const r = navRowOf(h); return !!r && r.FSRQ === ASOF; }).map(h => h.code);
 const navEstCodes = holdings.filter(h => !navRealCodes.includes(h.code)).map(h => h.code);
 const navOK = navEstCodes.length === 0;   // 仅「全部为当日真实净值」时为 true
+
+// ---------- 6b. 可卖（成熟）份额 —— 持仓成本表.md 第一节「其中成熟份额」列 ----------
+// v7.12（2026-12-16 审计 P0-4）：卖出腿原来只看 `val > 0`，没有任何「可卖量」校验——持仓未成熟的份额
+// 卖出会被平台拒绝或按 1.5% 收费。唯一事实源＝`持仓成本表.md`（规则禁止在其他文件复制该表）。
+// 解析规则：单元格以数字开头 → 取该数（如 002987「5,890.61 份全部成熟…」）；
+// 否则若含「全部」→ 视为全部份额成熟；两者都不满足 → null（**不可卖**，卖出腿拒绝产出）。
+const sellableShares = {};
+try {
+  const costTxt = fs.readFileSync(DIR + '持仓成本表.md', 'utf8');
+  for (const line of costTxt.split('\n')) {
+    const c = line.split('|').map(x => x.trim());
+    if (c.length < 13 || !/^\d{6}$/.test(c[1])) continue;
+    const code = c[1], cell = (c[11] || '').replace(/\*/g, '').trim();
+    const m = cell.match(/^([\d,]+(?:\.\d+)?)\s*份/);
+    const all = /全部/.test(cell);
+    const shares = holdings.find(h => h.code === code)?.shares ?? null;
+    sellableShares[code] = m ? +m[1].replace(/,/g, '') : (all && shares !== null ? shares : null);
+  }
+} catch (e) { /* 成本表缺失 → sellableShares 为空 → 卖出腿一律不产出 */ }
+
 const reg = {};
 for (const h of holdings) {
   const s = '1.' + refOf[h.code], pairs = [];
@@ -900,21 +920,35 @@ const out = {
     if (!sellLeg) return null;
     if (!single || single < 100) return { leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技', sellCode: null, note: `缺口折算单笔 ${single} 元 < 100 → 本日不卖` };
     const order = sellLeg === 'wide' ? ['007045'] : ['025209', '007301', '011609'];
-    const pick = order.find(c => V[c] && V[c].val > 0) || null;
-    if (!pick) return { leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技', sellCode: null, note: `§1.2 卖出顺位（${order.join('→')}）内无可卖标的 → 本日不卖` };
-    // 金额 = min(单笔上限, 该基金现值)；份数 = 金额 ÷ 推算净值（向下取整）
-    const amt = Math.min(single, Math.floor(V[pick].val / 100) * 100);
-    const shares = V[pick].est > 0 ? Math.floor(amt / V[pick].est) : null;
-    const baseNote = `按 §1.2 卖出顺位卖 ${pick}；赎回不受 5 日间隔限制，但须「上一笔已回报确认」＋「S ≤ 成熟份额 M」（见 持仓成本表.md）＋单笔 ≤ 现值 40%`;
+    const cands = order.filter(c => V[c] && V[c].val > 0);
+    if (!cands.length) return { leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技', sellCode: null, note: `§1.2 卖出顺位（${order.join('→')}）内无可卖标的 → 本日不卖` };
+    // v7.12（P0-4）：顺位内只挑「可卖（成熟）份额 > 0」的标的；可卖量读不到 → 视为不可卖，不得凭 val>0 硬卖
+    const pick = cands.find(c => (sellableShares[c] ?? 0) > 0) || null;
+    if (!pick) return {
+      leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技', sellCode: null,
+      note: `顺位内标的均无可用可卖（成熟）份额（${cands.map(c => `${c}：${sellableShares[c] === null || sellableShares[c] === undefined ? '可卖份额未能校验（持仓成本表.md）' : `可卖 ${sellableShares[c]} 份`}`).join('；')}）→ 本日不卖`
+    };
+    const est = V[pick].est, mature = sellableShares[pick];
+    // v7.12（P0-4）三条约束同时生效：单笔 ≤ 缺口 50%｜≤ 现值 40%（singleFundCapOfVal）｜≤ 可卖份额×净值
+    const cap40 = Math.floor(V[pick].val * (ST.singleFundCapOfVal ?? 0.4) / 100) * 100;
+    const capShares = est > 0 ? Math.floor(est * mature / 100) * 100 : 0;
+    const amt = Math.min(single, Math.floor(V[pick].val / 100) * 100, cap40, capShares);
+    const baseNote = `按 §1.2 卖出顺位卖 ${pick}；可卖（成熟）${mature} 份≈${capShares} 元、现值 40% 上限 ${cap40} 元、单笔上限 ${single} 元 → 取最小 ${amt} 元；赎回不受 5 日间隔限制，但须「上一笔已回报确认」`;
+    if (!(amt >= 100)) return {
+      leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技',
+      sellCode: pick, sellName: V[pick].name, amt: null, shares: null, est, matureShares: mature, cap40, capShares, navGate,
+      note: `约束后单笔 ${amt} 元 < 100（可卖 ${mature} 份≈${capShares} 元／现值 40% 上限 ${cap40} 元）→ 本日不卖`
+    };
+    const shares = Math.min(Math.floor(amt / est), Math.floor(mature));
     // v7.12（P0-1）：净值含推算时不得「金额照算」——标的可备查，金额/份数一律不出
     if (navGate) return {
       leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技',
-      sellCode: pick, sellName: V[pick].name, amt: null, shares: null, est: V[pick].est, navGate,
+      sellCode: pick, sellName: V[pick].name, amt: null, shares: null, est, matureShares: mature, cap40, capShares, navGate,
       note: `⚠️ 净值含推算（真实 ${navRealCodes.length}/${holdings.length}）→ 本日不卖出、不出金额｜${baseNote}`
     };
     return {
       leg: sellLeg, legName: sellLeg === 'wide' ? '宽基' : '科技',
-      sellCode: pick, sellName: V[pick].name, amt, shares, est: V[pick].est, navGate,
+      sellCode: pick, sellName: V[pick].name, amt, shares, est, matureShares: mature, cap40, capShares, navGate,
       note: baseNote
     };
   })();
@@ -928,20 +962,57 @@ const out = {
   const sPlan = (() => {
     if (isRecheckDay !== true) return { act: false, reason: '非复核日' };
     if (Math.abs(wideDevPp) <= sBand) return { act: false, reason: `偏离 ${wideDevPp}pp ≤ ${sBand}pp` };
-    const amt = Math.min(Math.floor(Math.abs(devYuan) * 0.5 / 100) * 100, sMax);
+    const amt0 = Math.min(Math.floor(Math.abs(devYuan) * 0.5 / 100) * 100, sMax);
     const sellWide = devYuan > 0;
     const sellCode = sellWide ? '007045' : '025209';
     const buyCode = sellWide ? '011609' : '002987';
     const buyOk = !!(V[buyCode] && /开放申购/.test(String(V[buyCode].sgzt || '')));
     const gapBlocked = blocked.some(x => String(x).startsWith(buyCode));
+    // v7.12（P0-4）：卖出腿必须校验「该标的存在、有现值、可卖（成熟）份额够卖」
+    const sellV = V[sellCode];
+    const sellExists = !!(sellV && sellV.val > 0);
+    const sellMature = sellableShares[sellCode];
+    const sellEst = sellV?.est ?? null;
+    const cap40S = sellV ? Math.floor(sellV.val * (ST.singleFundCapOfVal ?? 0.4) / 100) * 100 : 0;
+    const capSharesS = (sellEst > 0 && sellMature) ? Math.floor(sellEst * sellMature / 100) * 100 : 0;
+    const amt = sellExists ? Math.min(amt0, cap40S, capSharesS) : 0;
+    const sharesNeed = (sellEst > 0 && amt > 0) ? Math.ceil(amt / sellEst) : null;
+    const sellOK = sellExists && sellMature !== null && sellMature !== undefined && sellMature > 0 && amt >= 100 && sharesNeed !== null && sharesNeed <= sellMature;
     // v7.12（P0-1）：净值含推算 → 结构换仓同样不得执行（同 §6 降级）
-    const act = amt >= 100 && buyOk && !gapBlocked && !navGate;
+    const act = sellOK && buyOk && !gapBlocked && !navGate;
+    const sellReason = !sellExists ? `卖出标的 ${sellCode} 不存在或无现值`
+      : (sellMature === null || sellMature === undefined) ? `${sellCode} 可卖份额未能校验（持仓成本表.md）`
+        : (!(sellMature > 0)) ? `${sellCode} 可卖（成熟）份额为 0`
+          : (amt < 100 ? `约束后单笔 ${amt} 元 < 100（可卖 ${sellMature} 份≈${capSharesS} 元／现值 40% ${cap40S} 元）` : null);
     return {
-      act, amt, sellCode, sellName: V[sellCode]?.name ?? null, buyCode, buyName: V[buyCode]?.name ?? null, buyOk, gapBlocked,
+      act, amt: sellOK ? amt : 0, sellCode, sellName: V[sellCode]?.name ?? null,
+      sellExists, sellMatureShares: sellMature ?? null, sellSharesNeed: sharesNeed, sellCap40: cap40S, sellCapShares: capSharesS,
+      buyCode, buyName: V[buyCode]?.name ?? null, buyOk, gapBlocked,
       reason: navGate ? `净值含推算（真实 ${navRealCodes.length}/${holdings.length}）→ 本日不换仓`
-        : (!buyOk ? `${buyCode} 非「开放申购」` : (gapBlocked ? `${buyCode} 申购 5 日间隔未满` : `宽基${sellWide ? '超配' : '低配'} ${wideDevPp}pp → 卖 ${sellCode}、买 ${buyCode}`))
+        : (sellReason ? `卖出腿不成立：${sellReason}` : (!buyOk ? `${buyCode} 非「开放申购」` : (gapBlocked ? `${buyCode} 申购 5 日间隔未满` : `宽基${sellWide ? '超配' : '低配'} ${wideDevPp}pp → 卖 ${sellCode}（≤可卖 ${sellMature} 份、≤现值 40%）${amt} 元、买 ${buyCode}`)))
     };
   })();
+
+  // v7.12（P0-4）：`盘中操作指令.md` §1.2 仓位护栏——「结构换仓与缺口动作同日发生时，两笔卖出合计 ≤ 当日 E 的 10%」。
+  // 原来代码与自检都没有这条约束：缺口卖出（单笔≤缺口50%）＋结构换仓（≤5000）可同日叠加到远超 10% E。
+  const SELL_CAP_PCT = 0.10;
+  const sellCapYuan = Math.floor(E * SELL_CAP_PCT / 100) * 100;
+  const gapSellAmt = (act && sellPlan && sellPlan.amt > 0) ? sellPlan.amt : 0;
+  const sellTotalBefore = gapSellAmt + (sPlan.act ? sPlan.amt : 0);
+  let sellCapTrimmed = 0;
+  if (gapSellAmt > 0 && sPlan.act && sellTotalBefore > sellCapYuan) {
+    const room = Math.max(0, Math.floor((sellCapYuan - gapSellAmt) / 100) * 100);
+    sellCapTrimmed = sPlan.amt - room;
+    if (room >= 100) {
+      const from = sPlan.amt;
+      sPlan.amt = room;
+      sPlan.reason += `；⚠️ 与缺口卖出同日：合计卖出 ≤10% E（${sellCapYuan} 元）→ 结构腿由 ${from} 元截断至 ${room} 元`;
+    } else {
+      sPlan.amt = 0; sPlan.act = false;
+      sPlan.reason += `；⚠️ 与缺口卖出同日且当日卖出已达 10% E 上限（${sellCapYuan} 元）→ 结构腿不执行（原 ${sellCapTrimmed + room} 元被截）`;
+    }
+  }
+  const sellTotalAmt = gapSellAmt + (sPlan.act ? sPlan.amt : 0);
 
   // ---------- v7.1（2026-12-02）：盘中层＝提前执行＋风险控制，不做方向预测 ----------
   const IN = CFG.intraday || {};
@@ -986,6 +1057,8 @@ const out = {
     intradayBufferPp: iBuf, intradaySizeFactor: IN.sizeFactor ?? 0.5,
     extremeRefs, intradayStructureAct, intradayStructureBandPp: IN.structureBandPp ?? 15,
     structureAct: sPlan.act, structureAmt: sPlan.amt ?? 0, structureSellCode: sPlan.sellCode ?? null, structureSellName: sPlan.sellName ?? null,
+    structureSellMatureShares: sPlan.sellMatureShares ?? null, structureSellSharesNeed: sPlan.sellSharesNeed ?? null,
+    sellCapPct: SELL_CAP_PCT, sellCapYuan, gapSellAmt, structureSellAmt: sPlan.act ? sPlan.amt : 0, sellTotalAmt, sellCapTrimmed,
     structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
     buyPlan, sellPlan,
     recheckAnchor: anchor, recheckEvery: every, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
@@ -1027,8 +1100,10 @@ if (out.strategyTarget.eqTargetPct !== null) {
   }
   if (st.sellPlan) {
     const sp = st.sellPlan;
-    L.push(`[卖出腿] ${st.actNow ? '**本日需执行**' : '本日不动作（差额未越死区，仅备查）'}｜超出在**${sp.legName}**腿｜${(sp.sellCode && sp.amt > 0) ? `**照此赎回：${sp.sellName}（${sp.sellCode}）${sp.amt} 元 ≈ ${sp.shares} 份**（份额按估算净值，下单日以真实净值确认）` : (sp.sellCode ? `${sp.sellName}（${sp.sellCode}）**本日不出金额**` : '无可卖标的')}｜${sp.note}`);
+    L.push(`[卖出腿] ${st.actNow ? '**本日需执行**' : '本日不动作（差额未越死区，仅备查）'}｜超出在**${sp.legName}**腿｜${(sp.sellCode && sp.amt > 0) ? `**照此赎回：${sp.sellName}（${sp.sellCode}）${sp.amt} 元 ≈ ${sp.shares} 份 ≤ 可卖 ${sp.matureShares} 份、≤ 现值 40%（${sp.cap40} 元）**（份额按估算净值，下单日以真实净值确认）` : (sp.sellCode ? `${sp.sellName}（${sp.sellCode}）**本日不出金额**` : '无可卖标的')}｜${sp.note}`);
   }
+  // v7.12（P0-4）：两腿卖出合计 ≤ 10% E（同日发生时）
+  if (st.sellTotalAmt > 0 || st.sellCapTrimmed > 0) L.push(`[卖出合计] 缺口卖出 ${st.gapSellAmt} 元＋结构卖出 ${st.structureSellAmt} 元＝**${st.sellTotalAmt} 元 ≤ 10% E（${st.sellCapYuan} 元）**${st.sellCapTrimmed > 0 ? `｜⚠️ 结构腿已按上限截去 ${st.sellCapTrimmed} 元` : ''}`);
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 只作方向参考，以 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}% vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}**｜corr≥0.80 归并＝${out.corr.corrGroups.length} 个敞口`);
