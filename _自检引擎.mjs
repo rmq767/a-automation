@@ -214,6 +214,45 @@ else {
       else ok('净值含推算强制不动作', `真实 ${calc.navRealCount}/${Vn} → actNow=false、卖出腿不出金额、结构不换仓`);
     } else ok('净值含推算强制不动作', '本日净值全部为真实值，闸门未触发');
 
+    // ---------- v7.13（2026-12-18）：兜底 β 必须带陈旧度 ----------
+    // 缺陷背景：兜底 β 只在「净值缺失／回归样本不足」时出场——正是最需要估算的场景；
+    // 旧版只有 usedFb（且漂移改兜底那条漏计）、只在 >60 天时打一行全局提示，报告里看不出「用的是哪天的系数」。
+    const FB_MAX = CFG.fallbackBetaMaxAgeDays;
+    if (FB_MAX === undefined) bad('兜底 β 陈旧阈值存在', '_参数.json 缺 fallbackBetaMaxAgeDays');
+    else ok('兜底 β 陈旧阈值存在', `${FB_MAX} 天`);
+    const fbUsed = Object.entries(calc.V).filter(([, v]) => v.betaSrc && v.betaSrc !== 'reg');
+    const markBads = fbUsed.filter(([, v]) => !/^\d{4}-\d{2}-\d{2}$/.test(String(v.betaAsOf || '')) || !Number.isFinite(v.betaAgeDays));
+    if (!fbUsed.length) ok('兜底 β 使用时带陈旧度', '本日无一只使用兜底（全部由本次回归给出）');
+    else if (markBads.length) bad('兜底 β 使用时带陈旧度', `${markBads.map(([c]) => c).join('、')} 缺 betaAsOf／betaAgeDays（取自何日、陈旧几天必须可读）`);
+    else ok('兜底 β 使用时带陈旧度', fbUsed.map(([c, v]) => `${c} 取自 ${v.betaAsOf}（${v.betaAgeDays} 天）`).join('；'));
+    // calc 汇总块与逐只标记同源，且陈旧度＝asof − betaAsOf（不许两套口径）
+    const fbBlock = calc.fallbackBeta || null;
+    if (!fbBlock) bad('calc 兜底 β 汇总块', '缺 calc.fallbackBeta（陈旧度不可审计）');
+    else {
+      const ref = calc.strategyTarget?.asof || calc.clock?.asof || null;
+      // 只对「已带合法 asOf」的条目复算，缺 asOf 的已由上一条 FAIL 拦截（避免把 null 当成 1970 年算出荒谬天数）
+      const aged = fbUsed.filter(([, v]) => /^\d{4}-\d{2}-\d{2}$/.test(String(v.betaAsOf || '')));
+      const expAgeOf = v => Math.max(0, Math.round((new Date(ref) - new Date(v.betaAsOf)) / 864e5));
+      const ageMismatch = aged.filter(([, v]) => ref && expAgeOf(v) !== v.betaAgeDays);
+      if (ageMismatch.length) bad('兜底 β 陈旧度自洽', `${ageMismatch.map(([c, v]) => `${c} calc ${v.betaAgeDays} 天 ≠ 复算 ${expAgeOf(v)} 天`).join('；')}`);
+      else ok('兜底 β 陈旧度自洽', !fbUsed.length ? '本日无使用' : (aged.length ? `按复盘日 ${ref ?? '—'} 复算一致` : '无有效 asOf 可复算（已在上一条判 FAIL）'));
+      const missUsed = fbUsed.filter(([c]) => !(fbBlock.perFund || {})[c]);
+      if (missUsed.length) bad('calc 兜底 β 逐只留痕', `${missUsed.map(([c]) => c).join('、')} 未写入 fallbackBeta.perFund`);
+      else ok('calc 兜底 β 逐只留痕', `${fbUsed.length} 只${fbUsed.length ? '（' + fbUsed.map(([c]) => c).join('、') + '）' : ''}`);
+      // 陈旧超阈：按 WARN 处理（阈值＝30 天）。理由：兜底只影响「净值含推算」的场景，而该场景已被 navGate 强制不动作，
+      // 数值风险有限；若判 FAIL 会在数据源连续故障时把当日报告整体拦死，恰是该出报告的时候没有报告。故要求强披露而非阻断。
+      const stale = fbUsed.filter(([, v]) => Number.isFinite(v.betaAgeDays) && v.betaAgeDays > (FB_MAX ?? 30));
+      if (stale.length) warn('兜底 β 陈旧超阈', `${stale.map(([c, v]) => `${c} 已 ${v.betaAgeDays} 天`).join('、')} > ${FB_MAX ?? 30} 天 → 推定净值／区间与盘中门均建立在该系数上；报告降级表须列为第一动作`);
+      else if (!fbUsed.length) ok('兜底 β 陈旧未超阈', '无使用');
+      else ok('兜底 β 陈旧未超阈', aged.length ? `最长 ${Math.max(...aged.map(([, v]) => v.betaAgeDays))} 天 ≤ ${FB_MAX ?? 30}` : '有使用但 asOf 缺失（见上方 FAIL）');
+      // 自动校正：--navfull 且非补做时应把可信回归写回状态文件（写回失败＝机制又断了）
+      const rf = fbBlock?.refreshed || {};
+      if (calc.clock?.backfill) ok('兜底 β 自动校正', `补做模式不写（${rf.note || '—'}）`);
+      else if (Array.isArray(rf.updated) && rf.updated.length) ok('兜底 β 自动校正', `本次回写 ${rf.updated.length} 只（asOf ${ref}）`);
+      else if (rf.note && /已是最新/.test(rf.note)) ok('兜底 β 自动校正', rf.note);
+      else warn('兜底 β 自动校正', `本次未回写：${rf.note || '—'}（非 --navfull 时属正常）`);
+    }
+
     // 结构换仓方向与偏离一致
     if (st.structureAct) {
       const expectSell = st.wideDevPp > 0 ? '007045' : '025209';
