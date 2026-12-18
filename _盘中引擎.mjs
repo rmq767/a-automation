@@ -64,7 +64,25 @@ const ledger = [];
 // ---------- 2. 常量 ----------
 const TECH = CFG.techCodes;
 const refOf = CFG.refOf;
-const FB = CFG.fallbackBeta;
+// v7.13（2026-12-18）：兜底 β 改为「种子＋状态文件」——旧版只有 `_参数.json` 手写一条路径、没有任何代码写入方，
+// 于是 2026-10-14 之后再未更新（64 天），而它恰恰只在「净值缺失／回归样本不足」时出场。
+// 现：`_参数.json` 的 fallbackBeta／fallbackBetaAsOf 退回**种子**（仅当状态文件缺该只时生效）；
+//     `历史数据/兜底β.json` 由引擎在「--navfull＋非补做＋配对≥40」时逐只回写（含 asOf），兜底值随主线走。
+const FB_SEED = CFG.fallbackBeta || {};
+const FB_STORE = DIR + '历史数据/兜底β.json';
+const FB_MAX_AGE = CFG.fallbackBetaMaxAgeDays ?? 30;
+let fbStore = null;
+try { fbStore = JSON.parse(fs.readFileSync(FB_STORE, 'utf8')); } catch (e) { fbStore = null; }
+const FB = {};
+for (const h of holdings) {
+  const s = fbStore?.beta?.[h.code], seed = FB_SEED[h.code];
+  const e = (s && s.asOf && Number.isFinite(s.beta)) ? { ...(seed || {}), ...s, src: '状态文件' }
+    : (seed && Number.isFinite(seed.beta)) ? { ...seed, asOf: CFG.fallbackBetaAsOf ?? null, src: '_参数.json 种子' }
+      : null;
+  // 兜底系数缺失＝回归失败时无系数可用 → E 会变成 NaN 而不报错，故在此 fail-closed
+  if (!e) { console.error(`FATAL: 兜底 β 缺失（${h.code} ${h.name}）：_参数.json fallbackBeta 与 历史数据/兜底β.json 均无该只，回归失败时无法估算`); process.exit(2); }
+  FB[h.code] = e;
+}
 const MK_SEC = CFG.observe.mkSec;
 const K_EM = CFG.observe.kline;
 const K_TX = K_EM.map(em => (MK_SEC.find(m => m.em === em) || {}).tx).filter(Boolean);
@@ -475,7 +493,39 @@ for (const h of holdings) {
     const seA = sigma * Math.sqrt(1 / n + (mx * mx) / sxx);
     o = { beta, alpha, sigma, corr: sxy / Math.sqrt(sxx * syy), n, tAlpha: seA > 0 ? +(alpha / seA).toFixed(2) : null };
   }
-  reg[h.code] = { ...(o || FB[h.code]), n: pairs.length, usedFb: !o, drift: o ? +Math.abs(o.beta - FB[h.code].beta).toFixed(3) : null };
+  reg[h.code] = { ...(o || FB[h.code]), n: pairs.length, usedFb: !o, betaSrc: o ? 'reg' : 'fb-nosample', drift: o ? +Math.abs(o.beta - FB[h.code].beta).toFixed(3) : null };
+}
+
+// ---------- 6c. v7.13（2026-12-18）：兜底 β 自动校正（写回状态文件）----------
+// 只在「本次回归可信」时回写，回写粒度＝每只（各带自己的 asOf），不删除未达标的旧条目、不倒填日期。
+const fbRefresh = { updated: [], kept: [], reason: '' };
+{
+  const promote = holdings.filter(h => reg[h.code].betaSrc === 'reg' && reg[h.code].n >= 40
+    && Number.isFinite(reg[h.code].beta) && Number.isFinite(reg[h.code].alpha)
+    && Number.isFinite(reg[h.code].sigma) && reg[h.code].sigma > 0);
+  if (IS_BACKFILL) fbRefresh.reason = '补做模式（--asof）不写，防兜底 asOf 倒流';
+  else if (!NAV_FULL) fbRefresh.reason = '非 --navfull（3 页≈60 点）不写，防低样本覆盖 280 点估计';
+  else if (!promote.length) fbRefresh.reason = '本次无可信回归（配对<40 或参照序列不可用）';
+  else {
+    const next = { ...(fbStore || {}) };
+    next.note = '机器写入（_盘中引擎.mjs 6c 段）：每次 --navfull 且该只回归成功（配对≥40）时逐只回写 β/α/σ/corr/n/asOf。人工勿手改；若手改必须连 asOf 一起改，否则陈旧度失真。_参数.json 的 fallbackBeta 仅作种子。';
+    next.beta = { ...(fbStore?.beta || {}) };
+    let changed = false;
+    for (const h of promote) {
+      const v = reg[h.code];
+      const e = { beta: +v.beta.toFixed(4), alpha: +v.alpha.toFixed(4), sigma: +v.sigma.toFixed(4), corr: +v.corr.toFixed(4), n: v.n, asOf: ASOF };
+      const p = next.beta[h.code];
+      if (p && p.asOf === e.asOf && p.beta === e.beta && p.alpha === e.alpha && p.sigma === e.sigma && p.corr === e.corr && p.n === e.n) { fbRefresh.kept.push(h.code); continue; }
+      next.beta[h.code] = e; fbRefresh.updated.push(h.code); changed = true;
+    }
+    if (changed) {
+      next.source = 'β回归（--navfull，配对 ≥40）';
+      next.updatedAt = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' });
+      next.asOf = Object.values(next.beta).map(x => x.asOf).filter(Boolean).sort().pop() ?? ASOF;
+      try { fs.writeFileSync(FB_STORE, JSON.stringify(next, null, 1) + '\n'); fbStore = next; }
+      catch (e) { fbRefresh.reason = '写回失败：' + e.message; }
+    } else fbRefresh.reason = '已是最新（数值与 asOf 均未变）';
+  }
 }
 
 // ---------- 7. 推算净值与仓位 ----------
@@ -493,17 +543,30 @@ for (const h of holdings) {
   const chg = IS_BACKFILL
     ? (refPct[emRef]?.[ASOF] != null ? +refPct[emRef][ASOF].toFixed(4) : null)
     : (s && s.f3 != null ? +s.f3 : null);
-  const r = reg[h.code], coef = (r.drift !== null && r.drift > 0.15) ? FB[h.code] : r;
+  const r = reg[h.code];
+  // v7.13：兜底系数的两条触发路径都必须在 V 里留痕——回归失败（fb-nosample）与 β 漂移>0.15（fb-drift）。
+  // 旧版只标 usedFb（＝回归失败），漂移改兜底那条在摘要里既无日期也无陈旧天数。
+  const driftOverride = r.drift !== null && r.drift > 0.15;
+  const coef = driftOverride ? FB[h.code] : r;
+  const betaSrc = driftOverride ? 'fb-drift' : (r.betaSrc || 'reg');
+  const fbMeta = betaSrc === 'reg' ? null : FB[h.code];
+  const fbAsOf = fbMeta ? (fbMeta.asOf ?? null) : null;
+  const fbAge = (fbAsOf && /^\d{4}-\d{2}-\d{2}$/.test(String(fbAsOf)))
+    ? Math.max(0, Math.round((new Date(ASOF) - new Date(fbAsOf)) / 864e5)) : null;   // 陈旧度一律按复盘日 ASOF 计
   let est = base, lo = base, hi = base;
   // 复盘日真实净值已发布（FSRQ = ASOF）→ 不得再用 β 推算覆盖（§E-4）
   const isReal = navRow.FSRQ === ASOF;
   if (chg !== null && !isReal) { const pred = coef.alpha + coef.beta * chg; est = base * (1 + pred / 100); lo = base * (1 + (pred - coef.sigma) / 100); hi = base * (1 + (pred + coef.sigma) / 100); }
+  const fbApplied = !!fbMeta && chg !== null && !isReal;   // 兜底系数是否真的进了 est/lo/hi（而非仅被选中）
   const val = h.shares * est; E += val; Elo += h.shares * lo; Ehi += h.shares * hi;
   if (TECH.includes(h.code)) Tech += val;
   const perShareYuan = est;
   V[h.code] = {
     name: h.name, shares: h.shares, fsrq: navRow.FSRQ, base, ref: refOf[h.code], refName: s ? s.f14 : null, refChg: chg,
-    beta: +coef.beta.toFixed(3), sigma: +coef.sigma.toFixed(3), corr: +coef.corr.toFixed(3), usedFb: r.usedFb, drift: r.drift, coefWarn: r.drift !== null && r.drift > 0.15,
+    beta: +coef.beta.toFixed(3), sigma: +coef.sigma.toFixed(3), corr: +coef.corr.toFixed(3), usedFb: r.usedFb, drift: r.drift, coefWarn: driftOverride,
+    // v7.13：兜底 β 的来源与陈旧度（calc 必带；摘要逐只标注、_自检引擎 据此断言）
+    betaSrc, betaAsOf: fbAsOf, betaAgeDays: fbAge, betaStale: fbAge !== null && fbAge > FB_MAX_AGE,
+    betaSrcFile: fbMeta ? (fbMeta.src ?? null) : null, fbApplied,
     // v5.5.1：α 与 t 值单列（§1.4f α 闸门；α 单位＝日涨跌 %，年化≈α×242）
     alpha: r.alpha !== undefined ? +r.alpha.toFixed(4) : null, tAlpha: r.tAlpha ?? null,
     est: +est.toFixed(4), lo: +lo.toFixed(4), hi: +hi.toFixed(4), val: +val.toFixed(2), cap40: +(val * (CFG.strategy?.singleFundCapOfVal ?? 0.4)).toFixed(0),
@@ -796,6 +859,25 @@ const out = {
     cptOut: [...(R.c0.d?.data?.diff || [])].sort((a, b) => a.f62 - b.f62).slice(0, 8).map(d => `${d.f14}:${(d.f62 / 1e8).toFixed(1)}亿(${d.f3}%)`)
   }
 };
+// ---------- 8d. v7.13：兜底 β 陈旧度汇总（calc 必带；摘要与 _自检引擎 据此断言）----------
+{
+  const used = Object.entries(V).filter(([, v]) => v.betaSrc && v.betaSrc !== 'reg');
+  out.fallbackBeta = {
+    maxAgeDays: FB_MAX_AGE,
+    storeFile: '历史数据/兜底β.json',
+    storeAsOf: fbStore?.asOf ?? null,
+    seedAsOf: CFG.fallbackBetaAsOf ?? null,
+    usedCodes: used.map(([c]) => c),
+    appliedCodes: used.filter(([, v]) => v.fbApplied).map(([c]) => c),
+    staleCodes: used.filter(([, v]) => v.betaStale).map(([c]) => c),
+    stale: used.some(([, v]) => v.betaStale),
+    perFund: Object.fromEntries(used.map(([c, v]) => [c, {
+      asOf: v.betaAsOf, ageDays: v.betaAgeDays, betaSrc: v.betaSrc,
+      srcFile: v.betaSrcFile, applied: v.fbApplied, stale: v.betaStale
+    }])),
+    refreshed: { updated: fbRefresh.updated, kept: fbRefresh.kept, note: fbRefresh.reason }
+  };
+}
 // ---------- 8e. 策略目标仓（v6.0 唯一决策：估值定中枢 × 趋势折扣）----------
 {
   const ST = CFG.strategy || {};
@@ -1129,19 +1211,33 @@ L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 只作方向参考，以 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}% vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}**｜corr≥0.80 归并＝${out.corr.corrGroups.length} 个敞口`);
 if (NAV_FULL) L.push(`  [--navfull] 净值补翻 ${navFullPages} 页（目标 ${NAV_PAGES} 页＝280 点）`);
 if (blocked.length) L.push(`[台账屏蔽（仅申购侧）] 申购间隔未满，本次不得再申购：${blocked.join('、')}`);
-// v7.7.2：兜底 β 的「有效期」——fallbackBetaAsOf 此前只写不读，跌破可信期仍会被静默用于覆盖新回归
+// v7.13（2026-12-18）：兜底 β 的陈旧度改为「每次使用就地标注 ＋ 超阈显式告警」。
+// 旧版只在 fallbackBetaAsOf >60 天时打一行全局提示，且 usedNow 只认 usedFb（漂移改兜底那只被漏计），
+// 60 天阈值也远宽于估值序列的 21 天——等它触发时，兜底值已经在最需要估算的场景里用了两个月。
 {
-  const asOf = CFG.fallbackBetaAsOf ? new Date(CFG.fallbackBetaAsOf) : null;
-  const age = asOf ? Math.round((new Date(today) - asOf) / 864e5) : null;
-  const usedNow = holdings.filter(h => V[h.code]?.usedFb).map(h => h.code);
-  if (age !== null && age > 60) L.push(`  ⚠️ 兜底 β 已 ${age} 天未更新（fallbackBetaAsOf ${CFG.fallbackBetaAsOf}）→ ${usedNow.length ? `本日 ${usedNow.join('、')} 正在使用（样本不足或 β 漂移>0.15）` : '本日未使用，但样本不足时会自动启用'}；请用「node _盘中引擎.mjs --navfull」取满 280 点后重估 _参数.fallbackBeta`);
+  const mdOf = d => { const p = String(d || '').split('-'); return p.length === 3 ? `${+p[1]} 月 ${+p[2]} 日` : '（无 asOf）'; };
+  const fbUsed = Object.entries(V).filter(([, v]) => v.betaSrc && v.betaSrc !== 'reg');
+  const storeAsOf = fbStore?.asOf ?? CFG.fallbackBetaAsOf ?? null;
+  const storeAge = storeAsOf ? Math.max(0, Math.round((new Date(ASOF) - new Date(storeAsOf)) / 864e5)) : null;
+  const refr = fbRefresh.updated.length
+    ? `本次已自动校正 ${fbRefresh.updated.length}/${holdings.length} 只（asOf ${ASOF}）`
+    : `本次未校正（${fbRefresh.reason || '—'}）`;
+  if (!fbUsed.length) {
+    L.push(`[兜底β] 本日未使用（${holdings.length} 只均由本次回归给出）｜存量取自 ${mdOf(storeAsOf)}（${storeAge === null ? '未知' : storeAge + ' 天前'}，阈值 ${FB_MAX_AGE} 天）｜${refr}`);
+  } else {
+    const items = fbUsed.map(([c, v]) => `${c} 取自 ${mdOf(v.betaAsOf)}（${v.betaAgeDays === null ? '陈旧度未知' : '已陈旧 ' + v.betaAgeDays + ' 天'}，${v.betaSrc === 'fb-drift' ? 'β 漂移>0.15 改用兜底' : '回归样本不足'}${v.fbApplied ? '' : '，本次未参与推算'}）`);
+    L.push(`[兜底β] ⚠️ 本日 ${fbUsed.length} 只使用兜底系数：${items.join('；')}｜阈值 ${FB_MAX_AGE} 天｜${refr}`);
+    const stale = fbUsed.filter(([, v]) => v.betaStale);
+    if (stale.length) L.push(`  ⚠️ 兜底 β 陈旧超阈（${FB_MAX_AGE} 天）：${stale.map(([c, v]) => `${c} 已 ${v.betaAgeDays} 天`).join('、')} → 推定净值与区间（E／Elo／Ehi）及盘中门都建立在该系数上；报告降级表必须把「兜底 β 陈旧 N 天」列第一动作，并沿用「净值含推算 → 本日强制不动作」；若连续多日未自动校正，先查净值页是否被限流（--navfull 串行补翻失败）`);
+    if (fbUsed.some(([, v]) => v.betaAsOf === null)) L.push(`  ⚠️ 兜底 β 缺 asOf（来源 ${fbUsed.map(([, v]) => v.betaSrcFile || '—').join('、')}）→ 陈旧度不可判，_自检引擎 会判 FAIL`);
+  }
 }
 if (redeemUnblocked.length) L.push(`[赎回不受间隔限制] 以下标的的旧「下一笔最早日期」只约束申购（前置＝上一笔回报已确认＋本笔份额 ≤ 台账核对值＋单笔 ≤ 现值 40%＋S ≤ 成熟额度 M）：${redeemUnblocked.join('、')}`);
 if (ndUnparsed.length) L.push(`  ⚠️ 台账**申购行**的「下一笔同标的最早日期」读不出日期（${ndUnparsed.join('、')}）→ 报告须人工核对 5 交易日间隔`);
 const stalePending = [...new Set(ledger.filter(l => isRedeem(l) && /待确认|待到账/.test(l.status) && today && (new Date(today) - new Date(l.date)) / 864e5 <= 3).map(l => l.code))];
 if (stalePending.length) L.push(`  ⚠️ 台账近 3 日内有「待确认／待到账」的赎回行（${stalePending.join('、')}）→ **第一节份额可能尚未下调** → 报告必须并列「赎回前／赎回后」两套口径并取较小值出数`);
 if (uncertain.length) L.push(`[存疑待回报] 这些标的的在途委托状态未经用户确认：${uncertain.join('、')} → 动作前必须先问一句`);
-for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr} α${v.alpha === null ? '—' : v.alpha + '%'} t${v.tAlpha === null || v.tAlpha === undefined ? '—' : v.tAlpha}${v.coefWarn ? ' ⚠️β漂移>0.15 已改用兜底' : ''}${v.usedFb ? ' ⚠️回归失败用兜底' : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
+for (const c in out.V) { const v = out.V[c]; if (v.error) { L.push(`  ${c} ${v.error}`); continue; } L.push(`  ${v.name}（${c}）基准 ${v.base}@${v.fsrq} → ${v.isReal ? '**当日真实净值定案（未推算）**' : '推算 ' + v.est + '［' + v.lo + '~' + v.hi + '］'}参照 ${v.refName} ${v.refChg}% β${v.beta} σ${v.sigma} corr${v.corr} α${v.alpha === null ? '—' : v.alpha + '%'} t${v.tAlpha === null || v.tAlpha === undefined ? '—' : v.tAlpha}${v.betaSrc === 'fb-drift' ? ' ⚠️β取兜底（漂移>0.15）' : (v.betaSrc === 'fb-nosample' ? ' ⚠️β取兜底（回归失败）' : '')}${v.betaSrc && v.betaSrc !== 'reg' ? `取自 ${v.betaAsOf ? `${+String(v.betaAsOf).slice(5, 7)} 月 ${+String(v.betaAsOf).slice(8, 10)} 日` : '无 asOf'}，${v.betaAgeDays === null ? '陈旧度未知' : '已陈旧 ' + v.betaAgeDays + ' 天'}${v.betaStale ? ` ⚠️超阈 ${FB_MAX_AGE} 天` : ''}` : ''}｜现值 ${v.val} 占权益 ${(v.val / out.E * 100).toFixed(2)}%｜40%上限 ${v.cap40}（≈${(v.cap40 / v.est).toFixed(0)}份）｜1万元≈${v.sharesFor10k}份｜SGZT:${v.sgzt}`); }
 for (const cd in out.refs) { const r = out.refs[cd]; const f = v => (v === null || v === undefined) ? '—' : v; L.push(`  参照 ${r.name}（${cd}）${r.price} ${r.chg}% 量比${r.liangbi}｜vs5日均额 ${f(r.amtVs5dPct)}%｜MA20 ${f(r.vma20)}% MA120 ${f(r.vma120)}% MA200 ${f(r.vma200)}%｜今日创250日新低=${f(r.newLow)}｜距250日高 ${f(r.vhigh250)}%${r.truncatedAt ? `｜⚠️ 日K 新浪兜底（不复权）已于 ${r.truncatedAt} 剪断` : (r.klineSrc === '新浪' ? '｜⚠️ 日K 新浪兜底（不复权）' : '')}`); }
 L.push(`[板块f62] ${Object.values(out.sect).map(v => `${v.f14}:${(v.f62 / 1e8).toFixed(2)}亿(f184 ${v.f184}%｜板块${v.f3}%)`).join(' ') || '未获取到'}`);
 
