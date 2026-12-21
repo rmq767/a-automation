@@ -51,6 +51,7 @@
   },
   "fallbackBetaAsOf": "2026-10-14",
   "fallbackBetaMaxAgeDays": 30,
+  "f62StaleAlertTradingDays": 5,
   "observe": {
     "mkSec": [
       { "em": "1.000001", "tx": "sh000001", "nm": "上证指数" },

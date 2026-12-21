@@ -409,6 +409,27 @@ const f62 = {
 };
 f62.q4 = (f62.streak.BK1326 >= 3 && f62.strong5.BK1326 >= 2) || (f62.streak.BK1325 >= 3 && f62.strong5.BK1325 >= 2);
 f62.q4Partial = !f62.q4 && (f62.streak.BK1326 >= 2 || f62.streak.BK1325 >= 2);
+// ---------- v7.14（2026-12-21）：f62 缺数「可读、可升级、可断言」 ----------
+// 缺陷背景：此前只给 closeDays（累计收盘档条数）与 lastClose，报告端把 closeDays=11 当成「已 11 天」，
+// 而真实连续缺失只有 3 个交易日（12-16~12-18）；缺数时既无升级告警也无机器断言 → 第 4 章可以含糊过去。
+// 现按 `历史数据/交易日历.json` 逐日判定：连续缺失＝末段「无 close 档」的交易日数目（不是累计缺失总数，
+// 12-04~12-14 那 7 天与 12-16 起的这一轮之间隔着 12-15 的成功记录，不得合并计数）。
+const F62_ALERT_DAYS = CFG.f62StaleAlertTradingDays ?? 5;
+{
+  const cut = ASOF || today;
+  // 盘中跑（未到收盘且非补做）时「今天」尚无收盘档，不能算作缺失，否则每天都会凭空多 1 天
+  const excludeToday = !IS_BACKFILL && (f62Session === 'intraday' || !isCloseSnapshot) && !f62.todayConfirmed;
+  const span = (Array.isArray(calendar) ? calendar : [])
+    .filter(d => d <= cut && !(excludeToday && d === today));
+  const closeSet = new Set(closes.map(r => r.d));
+  const run = [];
+  for (let i = span.length - 1; i >= 0 && !closeSet.has(span[i]); i--) run.unshift(span[i]);
+  f62.missingTradingDays = run.length;
+  f62.missingDates = run;
+  f62.alertThreshold = F62_ALERT_DAYS;
+  f62.alert = run.length >= F62_ALERT_DAYS;
+  f62.pause = !boardOK || run.length > 0;       // true＝第 4 章必须声明「本章暂停」
+}
 
 // ---- v1.5.3 量比自算：腾讯备用源没有 f10 字段，用「今日累计量/已交易分钟 ÷ 近5日日均量/240」补齐（近似口径，标注来源）----
 function elapsedTradingMin() {
@@ -1178,7 +1199,16 @@ fs.writeFileSync(DIR + RAW_FILE, JSON.stringify(R));
 const L = [];
 L.push(`[引擎] ${out.clock.start} 启动 → ${out.clock.landed} 落盘，取数 ${out.clock.fetchSec}s（${keys.length} 项并行）｜数据源 行情=${src.quote} 日K=${src.kline} 板块f62=${boardOK ? '东财OK' : '未获取到（仅展示，不入判据）'}｜净值 ${navOK ? `${holdings.length}/${holdings.length} 当日真实净值（FSRQ=${ASOF}）` : `**含推算**（真实 ${navRealCodes.length}/${holdings.length}：${navRealCodes.join('、') || '无'}；推算 ${navEstCodes.length} 只：${navEstCodes.join('、')}）`}`);
 if (src.quote.indexOf('腾讯') > -1) L.push('  ⚠️ 行情走腾讯备用源：量比已由腾讯日K自算（近似口径、标注来源）；两市成交额口径需标注「腾讯备用源，实时性未与东财交叉验证」');
-if (!boardOK) L.push('  ⚠️ 板块 f62 未获取到 → 只影响第 4 章展示（v6.0 资金流不入判据），报告写「板块资金流未获取到」即可');
+// v7.14（2026-12-21）：缺数不再是一句「未获取到」了事——给出最后成功日、连续缺失交易日数与升级告警，
+// 报告照抄；`_检查报告.mjs` 另做机器断言（缺失未声明 / 达阈值未升级 → FAIL）。旧版弱提示「写未获取到即可」已删：
+// 那句话正是第 4 章长期空着的许可。
+if (f62.pause) {
+  const md = f62.missingDates.length
+    ? `${f62.missingDates[0]}${f62.missingDates.length > 1 ? '～' + f62.missingDates[f62.missingDates.length - 1] : ''}`
+    : '—';
+  L.push(`  ⚠️ [f62缺数] 最后成功收盘 **${f62.lastClose ?? '无记录'}**，连续缺失 **${f62.missingTradingDays} 个交易日**（${md}）→ **第 4 章必须原句写「板块资金流数据未获取，本章暂停」并照抄本行的最后成功日与天数**；禁止留空、禁止用其他口径替代（替代源口径不可比）`);
+  if (f62.alert) L.push(`  🚨 [f62告警] 板块 f62 连续缺失 ${f62.missingTradingDays} 个交易日 ≥ 阈值 ${f62.alertThreshold} → **摘要与降级表必须升级为显式告警**（降级表该行加「🚨 告警」），并把「核查东财 push2 板块接口可达性」列为数据补取第一动作`);
+}
 // v7.12（P0-1）：净值含推算 → 显式写明「推算」，且本轮强制不动作；标题行不得再写「5/5 全部取到」
 if (!navOK) L.push(`  ⚠️ 净值含推算（推算 ${navEstCodes.length}/${holdings.length} 只：${navEstCodes.join('、')}；基准为上一交易日真实净值＋β 推算）→ **本日强制不动作、不出金额**，报告降级表必须写「净值含推算」并注明各只 FSRQ，把「补取 ${ASOF} 真实净值并重算」列第一动作`);
 if (!INTRADAY_MODE() && !isCloseSnapshot) L.push('  ⚠️ 本次不是收盘快照（快照 <14:57 或日期≠today）→ 两市成交额与 f62 收盘档**未落库**（防半日数据污染）；要补收盘数据请在 15:00 后重跑');
