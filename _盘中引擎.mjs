@@ -89,25 +89,46 @@ const K_TX = K_EM.map(em => (MK_SEC.find(m => m.em === em) || {}).tx).filter(Boo
 const BK = CFG.observe.board;   // BK0434（煤炭）已在 参数.observe.boardDisabled 停用，不再占位请求
 
 // ---------- 3. 取数工具 ----------
-function get(url, h, isBuf) {
+function get(url, h, isBuf, timeoutMs = 7000, deadlineAt = 0) {
   return new Promise(r => {
-    let done = false;
+    let done = false, hardT = null;
+    const finish = o => { if (done) return; done = true; if (hardT) clearTimeout(hardT); r(o); };
     const req = https.get(url, { headers: Object.assign({ 'User-Agent': 'Mozilla/5.0' }, h || {}) }, res => {
       const b = []; res.on('data', d => b.push(d));
-      res.on('end', () => { done = true; r({ status: res.statusCode, body: Buffer.concat(b).toString(isBuf ? 'latin1' : 'utf8') }); });
+      res.on('end', () => finish({ status: res.statusCode, body: Buffer.concat(b).toString(isBuf ? 'latin1' : 'utf8') }));
     });
-    req.setTimeout(7000, () => { if (!done) { req.destroy(); r({ status: 0, error: 'timeout' }); } });
-    req.on('error', e => { if (!done) r({ status: 0, error: e.message }); });
+    // 注意：https 的 setTimeout 走的是 socket 空闲计时，TLS 握手阶段计时会被重置（实测 1200ms 实际约 2.4s）。
+    // 带 deadlineAt 时另加一条硬定时器，保证单次尝试绝对不超过 deadline（预算才真正封得住）。
+    const tmo = deadlineAt ? Math.max(120, Math.min(timeoutMs, deadlineAt - Date.now())) : timeoutMs;
+    req.setTimeout(tmo, () => { req.destroy(); finish({ status: 0, error: 'timeout' }); });
+    if (deadlineAt) hardT = setTimeout(() => { req.destroy(); finish({ status: 0, error: 'deadline' }); }, Math.max(120, deadlineAt - Date.now()));
+    req.on('error', e => finish({ status: 0, error: e.message }));
   });
 }
-async function jget(url, h, tries = 3) {
-  let err = '';
+// v7.15（2026-12-21）：可选「总耗时预算」——有的接口单次成功率极低（板块 f62 实测约 1/12），
+// 需要更多次重试，但重试不能把整轮取数拖长（并行窗口里它最长，会顶住落盘时刻）。带预算时：
+// ① 单次超时 = min(tryTimeoutMs, 剩余预算)；② 退避 = min(400×(i+1), backoffCapMs)；
+// ③ 剩余预算不足以再放一次尝试（或再等一次退避）即收手 → **总耗时不超 budgetMs**。
+async function jget(url, h, tries = 3, opt = {}) {
+  const t0 = Date.now();
+  const budget = opt.budgetMs > 0 ? opt.budgetMs : 0;
+  const tmoMax = opt.tryTimeoutMs > 0 ? opt.tryTimeoutMs : 7000;
+  const cap = opt.backoffCapMs > 0 ? opt.backoffCapMs : 0;
+  const left = () => (budget ? budget - (Date.now() - t0) : Infinity);
+  const budgetEnd = budget ? t0 + budget : 0;
+  let err = '', attempts = 0;
   for (let i = 0; i < tries; i++) {
-    const r = await get(url, h);
-    if (r.status === 200 && r.body && r.body.length > 30) { try { return { d: JSON.parse(r.body), err: null }; } catch (e) { err = 'parse'; } } else err = r.error || 'http' + r.status;
-    await new Promise(x => setTimeout(x, 400 * (i + 1)));
+    const remain = left();
+    if (remain <= 150) break;                              // 预算见底：不再发起
+    attempts = i + 1;
+    // 单次尝试的硬截止 = min(本次超时上限, 预算终点) → 总耗时才真正不越 budgetMs
+    const r = await get(url, h, false, Math.min(tmoMax, remain), budgetEnd ? Math.min(budgetEnd, Date.now() + tmoMax) : 0);
+    if (r.status === 200 && r.body && r.body.length > 30) { try { return { d: JSON.parse(r.body), err: null, attempts, ms: Date.now() - t0 }; } catch (e) { err = 'parse'; } } else err = r.error || 'http' + r.status;
+    const wait = cap ? Math.min(400 * (i + 1), cap) : 400 * (i + 1);
+    if (left() - wait <= 150) break;                       // 等一下就会超预算：收手
+    await sleep(wait);
   }
-  return { d: null, err };
+  return { d: null, err, attempts, ms: Date.now() - t0 };
 }
 const MK = { Referer: 'https://data.eastmoney.com/' };
 const FU = { Referer: 'https://fundf10.eastmoney.com/' };
@@ -203,7 +224,19 @@ function appendTakeLog(rec) {
 // ---------- 4. 并行取数（主源东财，全部同时发起；净值独立）----------
 const jobs = {};
 jobs.snapEm = jget(`https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${MK_SEC.map(x => x.em).join(',')}&fields=f12,f14,f2,f3,f6,f8,f10,f62,f137,f184,f124`, MK);
-jobs.bkEm = jget(`https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${BK.map(b => '90.' + b[0]).join(',')}&fields=f12,f14,f3,f62,f184`, MK);
+// v7.16（2026-12-22）：板块 f62 改「两段式」取数。实测（经 §9.1 代理，2026-12-21 上午 32 次）该接口
+// 单次成功率 p≈0.19，且失败**成片、窗口相关**（4 组紧堆 8 次分别为 0/8、4/8、0/8、2/8），
+// 所以「8 次全挤在 10s 内」＝在同一窗口里多问几遍，收益有限。改为：
+//   ① 紧堆段（随主并行窗口跑）：3 次、10s 预算、单次超时 1.2s、退避封顶 600ms
+//      → 正常日子第 1 次就中，**零额外耗时**；全失败路径 ≤ 3×1.2＋0.4＋0.6 ≈ 4.6s。
+//   ② 跨窗口段：其余取数全部跑完后再补 2 轮，每轮前各等 12s（换时间窗再问），每轮 3 次、3s 预算。
+//      最坏 +2×(12＋3.0) ≈ 30s。**总失败路径额外 ≈ 35s**，正常路径 0s。
+// 取不到仍按 v7.14 声明缺数；本段只提高「拿到」的概率，不引入任何替代口径。
+const F62_URL = `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${BK.map(b => '90.' + b[0]).join(',')}&fields=f12,f14,f3,f62,f184`;
+const F62_S1 = { tries: 3, opt: { budgetMs: 10000, tryTimeoutMs: 1200, backoffCapMs: 600 } };
+const F62_S2 = { rounds: 2, gapMs: 12000, tries: 3, opt: { budgetMs: 3000, tryTimeoutMs: 1200, backoffCapMs: 400 } };
+const f62Try = { stage1: null, stage2: [] };
+jobs.bkEm = jget(F62_URL, MK, F62_S1.tries, F62_S1.opt);
 for (const s of K_EM) jobs['k' + s] = jget(`https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${s}&fields1=f1,f2,f3&fields2=f51,f53,f57&klt=101&fqt=1&end=20500101&lmt=280`, MK);
 jobs.trend = jget('https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=1.512480&fields1=f1,f2,f3,f7&fields2=f51,f53,f55,f56&iscr=0&ndays=1', MK);
 // 盘中默认取 1~3 页（60 个净值点）→ β 回归才有 ≥40 对；--navfull 时第 2 页起由下方串行补翻（防限流）
@@ -311,6 +344,30 @@ if (K_MISS.length) {
   process.exit(3);
 }
 
+// ---------- 4c. 板块 f62 第二段：跨窗口补两轮（v7.16）----------
+// 走到这里时其余取数（行情／日K／净值／估值／榜单）已全部落定，跨窗口补取不再拖慢它们；
+// 仍取不到就当缺数处理（v7.14），不阻塞、不替代。每次尝试与结果逐段落台账，
+// 便于事后判断「紧堆就中了」还是「跨窗口才拿到」。
+f62Try.stage1 = {
+  attempts: R.bkEm.attempts ?? 0, ok: !!R.bkEm.d?.data?.diff, err: R.bkEm.err ?? null,
+  ms: R.bkEm.ms ?? null, tries: F62_S1.tries, budgetMs: F62_S1.opt.budgetMs,
+};
+if (!f62Try.stage1.ok) {
+  for (let round = 1; round <= F62_S2.rounds; round++) {
+    await sleep(F62_S2.gapMs);
+    const rr = await jget(F62_URL, MK, F62_S2.tries, F62_S2.opt);
+    f62Try.stage2.push({ round, gapMs: F62_S2.gapMs, attempts: rr.attempts ?? 0, ok: !!rr.d?.data?.diff, err: rr.err ?? null, ms: rr.ms ?? null });
+    if (rr.d?.data?.diff) { R.bkEm = rr; break; }
+  }
+}
+const f62Fetch = {
+  stage1: f62Try.stage1,
+  stage2: f62Try.stage2,
+  attempts: (f62Try.stage1.attempts || 0) + f62Try.stage2.reduce((t, x) => t + (x.attempts || 0), 0),
+  elapsedMs: (f62Try.stage1.ms || 0) + f62Try.stage2.reduce((t, x) => t + (x.gapMs || 0) + (x.ms || 0), 0),
+  result: f62Try.stage1.ok ? 'stage1' : (f62Try.stage2.some(x => x.ok) ? 'stage2' : 'failed'),
+};
+
 if (R.bkEm.d?.data?.diff) for (const x of R.bkEm.d.data.diff) (secIds[x.f12] = x);
 const sect = {}; for (const x of (R.bkEm.d?.data?.diff || [])) sect[x.f12] = x;
 const boardOK = !!(R.bkEm.d?.data?.diff);
@@ -348,6 +405,7 @@ appendTakeLog({
   quote: src.quote, kline: src.kline,
   klineSrc: Object.fromEntries(K_EM.map(s => [s.split('.')[1], kmeta[s].src])),
   lastBar: _lastBar,
+  f62: f62Fetch,
   sinaCut: Object.fromEntries(Object.keys(kmeta).filter(k => kmeta[k].cut).map(k => [k.split('.')[1], { gapAt: kmeta[k].cut.at, keptBars: kl[k].length }])),
 });
 
@@ -1208,6 +1266,11 @@ if (f62.pause) {
     : '—';
   L.push(`  ⚠️ [f62缺数] 最后成功收盘 **${f62.lastClose ?? '无记录'}**，连续缺失 **${f62.missingTradingDays} 个交易日**（${md}）→ **第 4 章必须原句写「板块资金流数据未获取，本章暂停」并照抄本行的最后成功日与天数**；禁止留空、禁止用其他口径替代（替代源口径不可比）`);
   if (f62.alert) L.push(`  🚨 [f62告警] 板块 f62 连续缺失 ${f62.missingTradingDays} 个交易日 ≥ 阈值 ${f62.alertThreshold} → **摘要与降级表必须升级为显式告警**（降级表该行加「🚨 告警」），并把「核查东财 push2 板块接口可达性」列为数据补取第一动作`);
+}
+// v7.16：把「紧堆就中了／跨窗口才拿到／两段都没中」写进摘要（报告降级表照抄一行，勿自行判断）
+if (f62Fetch.stage2.length) {
+  const rounds = f62Fetch.stage2.map(x => `第 ${x.round} 轮 ${x.attempts} 次${x.ok ? '成功' : '未中'}`).join('、');
+  L.push(`  ⓘ [f62取数] 紧堆 ${f62Fetch.stage1.attempts} 次未中（${f62Fetch.stage1.ms ?? '—'}ms）→ 跨窗口补 ${f62Fetch.stage2.length} 轮：${rounds}｜共 ${f62Fetch.attempts} 次、额外 ${(f62Fetch.elapsedMs / 1000).toFixed(1)}s｜${f62Fetch.result === 'stage2' ? '**本日 f62 由跨窗口段取到**（口径不变，仍为东财板块 f62）' : '两段均未取到 → 按缺数声明处理，不替代'}`);
 }
 // v7.12（P0-1）：净值含推算 → 显式写明「推算」，且本轮强制不动作；标题行不得再写「5/5 全部取到」
 if (!navOK) L.push(`  ⚠️ 净值含推算（推算 ${navEstCodes.length}/${holdings.length} 只：${navEstCodes.join('、')}；基准为上一交易日真实净值＋β 推算）→ **本日强制不动作、不出金额**，报告降级表必须写「净值含推算」并注明各只 FSRQ，把「补取 ${ASOF} 真实净值并重算」列第一动作`);

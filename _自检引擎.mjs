@@ -263,13 +263,17 @@ else {
     if (F62C.missingTradingDays === undefined) bad('calc f62 连续缺失可读', '缺 f62.missingTradingDays／missingDates（报告只能靠猜，历史上已把 closeDays 误当缺失天数）');
     else {
       // 独立复算：交易日历末段「连续无 f62 收盘档」的交易日数（盘中/非收盘快照不把今天算缺失，与引擎同口径）
+      // ⚠️ 日历必须在**引擎跑完之后**重读：本文件开头读到的是运行前状态，末点可能落后
+      // （实测 2026-12-22：开头末点 12-18、引擎补写到 12-22），拿旧日历复算会与 calc 差 1~2 天。
+      let calDates = CAL.dates;
+      try { const j = rd('历史数据/交易日历.json'); if (Array.isArray(j.dates) && j.dates.length) calDates = j.dates; } catch (e) { /* 退回开头快照 */ }
       const histF = DIR + 'f62_history.jsonl';
       const hist = fs.existsSync(histF)
         ? fs.readFileSync(histF, 'utf8').trim().split('\n').filter(Boolean).map(x => JSON.parse(x))
         : [];
       const cset = new Set(hist.filter(r => r.session === 'close').map(r => r.d));
       const asof = calc.strategyTarget?.asof ?? calc.clock?.asof ?? T;
-      const span = CAL.dates.filter(d => d <= asof);
+      const span = calDates.filter(d => d <= asof);
       let n = 0;
       for (let i = span.length - 1; i >= 0 && !cset.has(span[i]); i--) n++;
       const excludeToday = !calc.clock?.backfill && !F62C.todayConfirmed && !calc.isCloseSnapshot && span[span.length - 1] === T;
