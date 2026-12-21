@@ -174,6 +174,41 @@ else {
   } catch (e) { warn('目标仓行', '.tmp_calc.json 解析失败：' + e.message); }
 }
 
+// ---------- 10. 板块 f62 缺数必须显式声明（v7.14，2026-12-21） ----------
+// 缺陷背景：f62 自 12-04 起长期缺数，报告第 4 章只写一句「未获取到（最近确认收盘 12-15，已 11 天）」——
+// 「11」是把 calc.f62.closeDays（累计收盘档 11 条）当成了缺失天数，真实连续缺失只有 3 个交易日；
+// 且没有任何机器断言兜底，模型可以写也可以不写。现按 calc.f62.missingTradingDays 判定：
+//   缺数未声明（本章暂停／最后成功日／连续天数）→ FAIL；连续缺失达阈值但降级表未升级告警 → FAIL。
+// 生效日期门：历史报告是当日记录（不追改），早于 v7.14 的报告只 WARN 不追溯。
+const F62_ENFORCE_FROM = '2026-12-21';
+{
+  const f62c = calc?.f62;
+  if (!calc) warn('板块 f62 缺数声明', '无 .tmp_calc*.json → 跳过');
+  else if (!f62c || f62c.missingTradingDays === undefined) warn('板块 f62 缺数声明', 'calc 缺 f62.missingTradingDays（引擎版本早于 v7.14）→ 跳过');
+  else if (rptDate && rptDate < F62_ENFORCE_FROM) warn('板块 f62 缺数声明', `本断言自 v7.14（${F62_ENFORCE_FROM}）起生效，${rptDate} 报告不追溯（当日记录不改写）`);
+  else {
+    const miss = f62c.missingTradingDays;
+    const thr = f62c.alertThreshold ?? 5;
+    const pauseLine = lines.find(l => l.includes('本章暂停') && /板块|f62/.test(l)) || '';
+    if (miss === 0) {
+      if (pauseLine) warn('板块 f62 缺数声明', `台账显示 f62 已落库（${f62c.lastClose}），报告却写「本章暂停」→ 矛盾，请核对`);
+      else ok('板块 f62 缺数声明', '本日 f62 已落库，无须声明');
+    } else {
+      const need = [];
+      if (!pauseLine) need.push('第 4 章原句「板块资金流数据未获取，本章暂停」');
+      if (f62c.lastClose ? !raw.includes(f62c.lastClose) : !/无记录|无历史收盘档/.test(raw)) need.push(`最后成功日 ${f62c.lastClose ?? '（台账无记录）'}`);
+      if (!new RegExp(`(^|[^\\d])${miss}\\s*个?\\s*交易日`).test(raw)) need.push(`连续缺失 ${miss} 个交易日`);
+      if (need.length) bad('板块 f62 缺数声明', `缺数 ${miss} 个交易日（最后成功 ${f62c.lastClose ?? '无记录'}），报告缺：${need.join('、')}（不得留空、不得用其他口径替代）`);
+      else ok('板块 f62 缺数声明', `最后成功 ${f62c.lastClose ?? '无记录'}｜连续缺失 ${miss} 个交易日（本章已暂停声明）`);
+      if (miss >= thr) {
+        const escalated = lines.some(l => /板块\s*f62|板块资金流/.test(l) && /🚨|告警/.test(l));
+        if (escalated) ok('板块 f62 缺数升级告警', `连续缺失 ${miss} ≥ 阈值 ${thr} 个交易日，降级表已升级为显式告警`);
+        else bad('板块 f62 缺数升级告警', `连续缺失 ${miss} ≥ 阈值 ${thr} 个交易日，降级表未见「🚨／告警」→ 须升级为显式告警并把核查 push2 可达性列为数据补取第一动作`);
+      } else ok('板块 f62 缺数升级告警', `连续缺失 ${miss} < 阈值 ${thr}，未到升级线`);
+    }
+  }
+}
+
 // ---------- 输出 ----------
 const fails = res.filter(r => r.lv === 'FAIL');
 console.log(`\n检查对象：${file}\n` + '─'.repeat(64));
