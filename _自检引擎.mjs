@@ -253,6 +253,37 @@ else {
       else warn('兜底 β 自动校正', `本次未回写：${rf.note || '—'}（非 --navfull 时属正常）`);
     }
 
+    // ---------- v7.14（2026-12-21）：f62 缺数必须可读、达阈值必须置告警 ----------
+    // 缺陷背景：calc.f62 只有 closeDays（累计收盘档条数）与 lastClose，缺「连续缺失交易日数」——
+    // 报告端把 closeDays=11 写成「已 11 天」，真实连续缺失只有 3 个交易日；且无任何断言拦截。
+    const F62T = CFG.f62StaleAlertTradingDays;
+    if (!Number.isInteger(F62T) || F62T < 1) bad('f62 缺数告警阈值存在', `_参数.json f62StaleAlertTradingDays=${F62T}（须为正整数）`);
+    else ok('f62 缺数告警阈值存在', `${F62T} 个交易日`);
+    const F62C = calc.f62 || {};
+    if (F62C.missingTradingDays === undefined) bad('calc f62 连续缺失可读', '缺 f62.missingTradingDays／missingDates（报告只能靠猜，历史上已把 closeDays 误当缺失天数）');
+    else {
+      // 独立复算：交易日历末段「连续无 f62 收盘档」的交易日数（盘中/非收盘快照不把今天算缺失，与引擎同口径）
+      const histF = DIR + 'f62_history.jsonl';
+      const hist = fs.existsSync(histF)
+        ? fs.readFileSync(histF, 'utf8').trim().split('\n').filter(Boolean).map(x => JSON.parse(x))
+        : [];
+      const cset = new Set(hist.filter(r => r.session === 'close').map(r => r.d));
+      const asof = calc.strategyTarget?.asof ?? calc.clock?.asof ?? T;
+      const span = CAL.dates.filter(d => d <= asof);
+      let n = 0;
+      for (let i = span.length - 1; i >= 0 && !cset.has(span[i]); i--) n++;
+      const excludeToday = !calc.clock?.backfill && !F62C.todayConfirmed && !calc.isCloseSnapshot && span[span.length - 1] === T;
+      const expectMiss = excludeToday ? Math.max(0, n - 1) : n;
+      if (F62C.missingTradingDays === expectMiss) ok('f62 连续缺失独立复算', `${expectMiss} 个交易日（最后成功 ${F62C.lastClose ?? '无记录'}；日历 ${asof} 截止${excludeToday ? '，今日未收盘不计' : ''}）`);
+      else bad('f62 连续缺失独立复算', `calc ${F62C.missingTradingDays} ≠ 复算 ${expectMiss}（最后成功 ${F62C.lastClose ?? '无记录'}）`);
+      if (!Array.isArray(F62C.missingDates) || F62C.missingDates.length !== F62C.missingTradingDays) bad('calc f62 缺失日期可读', `missingDates=${JSON.stringify(F62C.missingDates)} 与天数 ${F62C.missingTradingDays} 不一致`);
+      else ok('calc f62 缺失日期可读', F62C.missingTradingDays ? F62C.missingDates.join('、') : '无缺失');
+      if (!!F62C.alert === (F62C.missingTradingDays >= F62T)) ok('f62 达阈值置告警', `缺失 ${F62C.missingTradingDays} / 阈值 ${F62T} → alert=${!!F62C.alert}`);
+      else bad('f62 达阈值置告警', `缺失 ${F62C.missingTradingDays}、阈值 ${F62T}，但 alert=${!!F62C.alert}（达阈值必须置告警）`);
+      if (F62C.missingTradingDays > 0 && !/本章暂停/.test(out)) bad('引擎摘要含 f62 暂停声明指令', 'f62 缺数但摘要未输出「本章暂停」指令 → 报告第 4 章会留空');
+      else ok('引擎摘要含 f62 暂停声明指令', F62C.missingTradingDays > 0 ? `已输出（缺失 ${F62C.missingTradingDays} 个交易日）` : '本日不缺数');
+    }
+
     // 结构换仓方向与偏离一致
     if (st.structureAct) {
       const expectSell = st.wideDevPp > 0 ? '007045' : '025209';
