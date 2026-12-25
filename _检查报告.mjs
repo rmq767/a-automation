@@ -121,7 +121,7 @@ if (calc && sameDayCalc) {
   // 现同时接受「整数四舍五入值」与「两位小数值」两种写法（去千分位后比对）。
   const has = v => v != null && (flat.includes(String(Math.round(v))) || flat.includes(Number(v).toFixed(2)) || raw.includes(String(v)));
   // v7.12：E／TOT／Tech 拆成三条独立断言，便于自检逐个确认「真正执行」而不是整块跳过
-  for (const [k, v] of [['E', calc.E], ['TOT', calc.TOT], ['Tech', calc.Tech]]) {
+  for (const [k, v] of [['E', calc.E], ['TOT', calc.TOT], ['Tech', calc.Tech], ['LowVol', calc.LowVol]]) {
     if (has(v)) ok(`${k} 与引擎一致`, `${k} ${v}（${calcFile}，asof ${calcDate}）`);
     else bad(`${k} 与引擎一致`, `报告未出现 ${k}=${v}（引擎 ${calcFile}，可能用了旧数或手算）`);
   }
@@ -181,6 +181,31 @@ else {
 //   缺数未声明（本章暂停／最后成功日／连续天数）→ FAIL；连续缺失达阈值但降级表未升级告警 → FAIL。
 // 生效日期门：历史报告是当日记录（不追改），早于 v7.14 的报告只 WARN 不追溯。
 const F62_ENFORCE_FROM = '2026-12-21';
+
+// ---------- 10b. 三腿结构与黄金触发必须显式声明（v7.15，2026-12-25） ----------
+// 缺陷背景：v7.15 起结构由两腿（宽基/科技）扩为三腿（宽基/科技/低波），黄金为条件触发的非权益对冲位。
+// 报告若仍只写「宽基/科技」而不写低波与黄金，等于新规则未落地；且黄金触发/退出状态必须与引擎 calc 一致。
+// 生效日期门：历史报告是当日记录（不追改），早于 v7.15 的报告只 WARN 不追溯。
+const V715_ENFORCE_FROM = '2026-12-25';
+{
+  if (!calc) warn('三腿结构声明', '无 .tmp_calc*.json → 跳过');
+  else if (!sameDayCalc) warn('三腿结构声明', `calc 的 asof=${calcDate ?? '未知'}、报告属 ${rptDate ?? '未知'} 日 → 不同日不比对`);
+  else if (rptDate && rptDate < V715_ENFORCE_FROM) warn('三腿结构声明', `本断言自 v7.15（${V715_ENFORCE_FROM}）起生效，${rptDate} 报告不追溯（当日记录不改写）`);
+  else {
+    const st = calc.strategyTarget;
+    // 三腿结构：报告必须出现「低波」字样（v7.15 新增腿）
+    if (st && st.lowVolTargetYuan != null) {
+      if (/低波|027138/.test(raw)) ok('三腿结构声明', `低波目标 ${(st.lowVolTargetYuan / 1e4).toFixed(1)} 万（15%E）｜现 ${(st.lowVolCurYuan / 1e4).toFixed(1)} 万`);
+      else bad('三腿结构声明', `calc 已输出低波腿（目标 ${st.lowVolTargetYuan} 元），报告未出现「低波」或 027138 → 新规则未落地`);
+    } else warn('三腿结构声明', 'calc 缺 strategyTarget.lowVolTargetYuan（引擎版本早于 v7.15）→ 跳过');
+    // 黄金触发：报告必须出现「黄金」或 000217（无论启用/退出/不启用）
+    const gt = calc.goldTrigger;
+    if (gt) {
+      if (/黄金|000217/.test(raw)) ok('黄金触发声明', `回撤 ${gt.dd ?? '—'}%｜${gt.enabled ? '启用' : (gt.exit ? '退出' : '不启用')}（${gt.reason}）`);
+      else bad('黄金触发声明', `calc 已输出黄金触发状态（${gt.reason}），报告未出现「黄金」或 000217 → 新规则未落地`);
+    }
+  }
+}
 {
   const f62c = calc?.f62;
   if (!calc) warn('板块 f62 缺数声明', '无 .tmp_calc*.json → 跳过');

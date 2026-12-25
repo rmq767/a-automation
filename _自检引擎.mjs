@@ -288,13 +288,56 @@ else {
       else ok('引擎摘要含 f62 暂停声明指令', F62C.missingTradingDays > 0 ? `已输出（缺失 ${F62C.missingTradingDays} 个交易日）` : '本日不缺数');
     }
 
-    // 结构换仓方向与偏离一致
+    // 结构换仓方向与偏离一致（v7.15：三腿版）
     if (st.structureAct) {
-      const expectSell = st.wideDevPp > 0 ? '007045' : '025209';
-      if (st.structureSellCode === expectSell) ok('结构换仓方向', `偏离 ${st.wideDevPp}pp → 卖 ${st.structureSellCode}`);
-      else bad('结构换仓方向', `偏离 ${st.wideDevPp}pp 应为 ${expectSell}，calc ${st.structureSellCode}`);
+      // 三腿偏离判定：找偏离最大的腿（绝对值）
+      const devs = [
+        { leg: 'wide', devPp: st.wideDevPp, sell: '007045' },
+        { leg: 'tech', devPp: st.techDevPp, sell: '025209' },
+        { leg: 'lowVol', devPp: st.lowVolDevPp, sell: ST.lowVolCode ?? '027138' }
+      ];
+      const maxDev = devs.reduce((a, b) => Math.abs(b.devPp) > Math.abs(a.devPp) ? b : a);
+      const expectSell = maxDev.sell;
+      if (st.structureSellCode === expectSell) ok('结构换仓方向', `${maxDev.leg} 偏离 ${maxDev.devPp}pp → 卖 ${st.structureSellCode}`);
+      else bad('结构换仓方向', `${maxDev.leg} 偏离 ${maxDev.devPp}pp 应为 ${expectSell}，calc ${st.structureSellCode}`);
       if (st.structureAmt <= (ST.structureMaxPerCheck ?? 5000)) ok('结构换仓单笔上限');
       else bad('结构换仓单笔上限', `${st.structureAmt} > ${ST.structureMaxPerCheck}`);
+    }
+
+    // ---------- v7.15：三腿结构与黄金触发的独立断言 ----------
+    // 低波权重 15%
+    if (ST.lowVolShare !== 0.15) bad('低波权重 15%', `_参数.json strategy.lowVolShare=${ST.lowVolShare}（应为 0.15）`);
+    else ok('低波权重 15%', `${(ST.lowVolShare * 100).toFixed(0)}%`);
+    // 黄金触发阈值 10%
+    if (ST.goldTriggerDrawdown !== 0.10) bad('黄金触发阈值 10%', `_参数.json strategy.goldTriggerDrawdown=${ST.goldTriggerDrawdown}（应为 0.10）`);
+    else ok('黄金触发阈值 10%', `${(ST.goldTriggerDrawdown * 100).toFixed(0)}%`);
+    // 黄金退出阈值 5%
+    if (ST.goldExitDrawdown !== 0.05) bad('黄金退出阈值 5%', `_参数.json strategy.goldExitDrawdown=${ST.goldExitDrawdown}（应为 0.05）`);
+    else ok('黄金退出阈值 5%', `${(ST.goldExitDrawdown * 100).toFixed(0)}%`);
+    // 分批建仓每批 5%
+    if (ST.lowVolTranchePct !== 0.05) bad('低波分批每批 5%', `_参数.json strategy.lowVolTranchePct=${ST.lowVolTranchePct}（应为 0.05）`);
+    else ok('低波分批每批 5%', `${(ST.lowVolTranchePct * 100).toFixed(0)}%`);
+    // 六只持仓覆盖（5 只常驻 + 低波虚拟 + 黄金虚拟 = 7 个 V 条目，但常驻 6 只）
+    const Vcodes = Object.keys(calc.V);
+    const expectCodes = ['002987', '007045', '007301', '011609', '025209', ST.lowVolCode ?? '027138'];
+    const missingCodes = expectCodes.filter(c => !Vcodes.includes(c));
+    if (missingCodes.length) bad('六只持仓覆盖', `缺 ${missingCodes.join('、')}`);
+    else ok('六只持仓覆盖', expectCodes.join('、'));
+    // 三腿偏离判定口径：宽基偏离＝实际宽基占比 − 50%
+    const wideDevExpect = +(((st.wideCurYuan || 0) / calc.E * 100) - (ST.wideShare ?? 0.5) * 100).toFixed(1);
+    if (close(wideDevExpect, st.wideDevPp, 0.15)) ok('三腿偏离判定口径（宽基）', `calc ${st.wideDevPp}pp vs 复算 ${wideDevExpect}pp`);
+    else bad('三腿偏离判定口径（宽基）', `calc ${st.wideDevPp} ≠ 复算 ${wideDevExpect}`);
+    // 黄金回撤口径与 q2 一致（calc.goldTrigger.dd 必须存在）
+    const gt = calc.goldTrigger;
+    if (!gt) bad('黄金触发 calc 字段', '缺 calc.goldTrigger');
+    else if (gt.dd === null || gt.dd === undefined) bad('黄金回撤口径可读', 'calc.goldTrigger.dd 为 null（净值序列不足）');
+    else ok('黄金回撤口径可读', `回撤 ${gt.dd}%（高点 ${gt.hi}）`);
+    // 三腿合计封顶 10%E（缺口卖出 + 结构卖出 + 黄金退出）
+    if (st.sellCapYuan !== undefined) {
+      const goldExitAmt = gt?.exit ? (gt.goldVal || 0) : 0;
+      const totalSell = (st.gapSellAmt || 0) + (st.structureSellAmt || 0) + goldExitAmt;
+      if (totalSell > st.sellCapYuan + 0.5) bad('三腿合计封顶 10%E', `卖出合计 ${totalSell} > 上限 ${st.sellCapYuan}`);
+      else ok('三腿合计封顶 10%E', `缺口 ${st.gapSellAmt}＋结构 ${st.structureSellAmt}＋黄金退出 ${goldExitAmt}＝${totalSell} ≤ ${st.sellCapYuan}`);
     }
 
     // ---------- v7.12（P0-4）：卖出腿约束（可卖份额 / 40% 现值 / 两腿合计 ≤10% E） ----------
