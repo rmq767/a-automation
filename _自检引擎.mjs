@@ -323,6 +323,18 @@ else {
     const missingCodes = expectCodes.filter(c => !Vcodes.includes(c));
     if (missingCodes.length) bad('六只持仓覆盖', `缺 ${missingCodes.join('、')}`);
     else ok('六只持仓覆盖', expectCodes.join('、'));
+    // v7.17（2026-12-25 晚）：每个持仓代码都必须进入净值取数队列（防止再次静默漏取）
+    // 判定标准：calc.V[code].latest 存在且 FSRQ 有效，或 calc.V[code].error 明确标注取数失败
+    // （若 code 存在于 V 但 error 为「净值未获取到」且 .tmp_raw 里无 n{code}1 键，说明取数队列漏了该 code）
+    const navQueueMiss = [];
+    for (const c of [...expectCodes, ST.goldCode ?? '000217']) {
+      const v = calc.V[c];
+      if (!v) { navQueueMiss.push(`${c}（V 无条目）`); continue; }
+      // 若 V 有条目但 error 为「净值未获取到」且无 seq 点数 → 取数队列漏了该 code
+      if (v.error === '净值未获取到') navQueueMiss.push(`${c}（净值未获取到＝取数队列漏取）`);
+    }
+    if (navQueueMiss.length) bad('持仓代码全部进入净值取数队列', navQueueMiss.join('、'));
+    else ok('持仓代码全部进入净值取数队列', '7/7（含低波虚拟 027138、黄金虚拟 000217）');
     // 三腿偏离判定口径：宽基偏离＝实际宽基占比 − 50%
     const wideDevExpect = +(((st.wideCurYuan || 0) / calc.E * 100) - (ST.wideShare ?? 0.5) * 100).toFixed(1);
     if (close(wideDevExpect, st.wideDevPp, 0.15)) ok('三腿偏离判定口径（宽基）', `calc ${st.wideDevPp}pp vs 复算 ${wideDevExpect}pp`);

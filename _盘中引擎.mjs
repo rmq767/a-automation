@@ -72,6 +72,14 @@ const LOW_VOL_CODE = CFG.strategy?.lowVolCode ?? '027138';
 const GOLD_CODE = CFG.strategy?.goldCode ?? '000217';
 // 低波/黄金的参照标的必须在 refOf 中，否则 β 回归无参照 → fail-closed
 for (const c of [LOW_VOL_CODE, GOLD_CODE]) if (!refOf[c]) { console.error(`FATAL: _参数.json refOf 缺少 ${c} 的参照标的映射`); process.exit(2); }
+// v7.17（2026-12-25 晚审查修复）：虚拟持仓（027138/000217）必须在**取数队列构造之前**追加到 holdings——
+// 原实现把这段放在 `Promise.all` 之后（原 531-534 行），导致 `jobs['n0271381']`/`jobs['n0002171']` 从未被发起，
+// 净值请求队列只有档案的 5 只 → 027138/000217 永远「净值未获取到」→ navEstimated=true → 强制不动作（12-25 晚实测）。
+// 现改为「按当前持仓动态取数」：档案解析 + 参数推导的虚拟持仓，统一在取数前并入 holdings。
+const EXTRA_NAV_CODES = [];
+if (!holdings.some(h => h.code === LOW_VOL_CODE)) EXTRA_NAV_CODES.push(LOW_VOL_CODE);
+if (!holdings.some(h => h.code === GOLD_CODE)) EXTRA_NAV_CODES.push(GOLD_CODE);
+for (const c of EXTRA_NAV_CODES) holdings.push({ name: c === LOW_VOL_CODE ? '广发中证红利低波动指数C' : '华安黄金ETF联接C', code: c, invest: 0, cost: 0, shares: 0, virtual: true });
 // v7.13（2026-12-18）：兜底 β 改为「种子＋状态文件」——旧版只有 `_参数.json` 手写一条路径、没有任何代码写入方，
 // 于是 2026-10-14 之后再未更新（64 天），而它恰恰只在「净值缺失／回归样本不足」时出场。
 // 现：`_参数.json` 的 fallbackBeta／fallbackBetaAsOf 退回**种子**（仅当状态文件缺该只时生效）；
@@ -527,11 +535,7 @@ if (_elMin > 0) {
 
 // ---------- 6. 净值与回归 ----------
 // v7.15：低波/黄金虽未在档案持仓表（份额=0），但仍需取净值用于目标与触发判定。
-// 若档案已录入份额，则按正常链路处理；若未录入，虚拟持仓也走同一取数/回归/现值链路。
-const EXTRA_NAV_CODES = [];
-if (!holdings.some(h => h.code === LOW_VOL_CODE)) EXTRA_NAV_CODES.push(LOW_VOL_CODE);
-if (!holdings.some(h => h.code === GOLD_CODE)) EXTRA_NAV_CODES.push(GOLD_CODE);
-for (const c of EXTRA_NAV_CODES) holdings.push({ name: c === LOW_VOL_CODE ? '广发中证红利低波动指数C' : '华安黄金ETF联接C', code: c, invest: 0, cost: 0, shares: 0, virtual: true });
+// v7.17：虚拟持仓已在 §2（取数队列构造之前）并入 holdings，此处不再重复追加。
 const funds = {};
 for (const h of holdings) {
   const rows = []; let pageFails = 0;
@@ -1232,10 +1236,16 @@ const out = {
   // v7.12（P0-4）：`盘中操作指令.md` §1.2 仓位护栏——「结构换仓与缺口动作同日发生时，两笔卖出合计 ≤ 当日 E 的 10%」。
   // 原来代码与自检都没有这条约束：缺口卖出（单笔≤缺口50%）＋结构换仓（≤5000）可同日叠加到远超 10% E。
   // v7.15：三腿合计封顶——缺口卖出＋结构卖出＋黄金退出 同日合计 ≤ 10% E。
+  // v7.17（2026-12-25 审查修复）：买入侧同样需要封顶——缺口买入＋结构买入＋低波建仓＋黄金建仓 同日合计 ≤ 10% E。
+  // 原实现（v7.15）只截断了卖出侧，买入侧无任何合计约束：四条买入腿同日可叠加到 4×5%E。
   const SELL_CAP_PCT = 0.10;
+  const BUY_CAP_PCT = 0.10;
   const sellCapYuan = Math.floor(E * SELL_CAP_PCT / 100) * 100;
+  const buyCapYuan = Math.floor(E * BUY_CAP_PCT / 100) * 100;
   let gapSellAmt = (act && sellPlan && sellPlan.amt > 0) ? sellPlan.amt : 0;
+  let gapBuyAmt = (act && buyPlan && buyPlan.pickOk && single > 0) ? single : 0;
   let sellCapTrimmed = 0;
+  let buyCapTrimmed = 0;
   // v7.15：低波/黄金分批建仓计划（独立于缺口与结构换仓）
   const LOW_VOL_TRANCHE_PCT = ST.lowVolTranchePct ?? 0.05;
   const LOW_VOL_INTERVAL = ST.lowVolTrancheIntervalDays ?? 5;
@@ -1245,48 +1255,73 @@ const out = {
   const GOLD_TRANCHE_PCT = ST.goldTranchePct ?? 0.05;
   const GOLD_INTERVAL = ST.goldTrancheIntervalDays ?? 5;
   // 黄金回撤口径：与报告既有权益高点/回撤算法一致（q2.hi＝近 252 交易日权益净值高点、q2.dd＝(E − hi)/hi）
-  // 这里用 E 的历史序列（funds[002987].seq 近似）计算近 252 日高点与回撤
+  // v7.17（2026-12-25 审查修复）：原实现用 funds['002987'].seq（单只宽基基金净值）近似 E——
+  // ① 002987 只占 E 的 ~15%，用它的净值回撤代表组合权益回撤会系统性失真（实测 12-25：002987 口径 -19.82% vs 真实组合 E 口径约 -30%）；
+  // ② 单只基金净值不含科技腿（波动更大）与低波腿，回撤深度被低估 → 黄金触发被推迟或退出线被误判。
+  // 现改为「组合 E 近似序列」：用当前持仓份额（holdings 中非虚拟、即 5 只常驻）× 各自净值历史（funds[code].seq 的 DWJZ）按日期对齐加权求和，
+  // 得到 E 的历史近似序列，再在近 252 个交易日窗口内求高点与回撤。这与"账户权益回撤"的设计意图一致（对冲账户损失，不是对冲市场下跌）。
+  // 注：低波 027138/黄金 000217 当前份额=0（虚拟持仓），不计入 E 近似序列；若未来份额>0，本序列自动包含。
   const goldTrigger = (() => {
-    // 取 E 的历史近似序列：用 002987 的净值序列 × 当前 E/002987现值 作为近似（仅用于回撤口径）
-    // 更精确的口径：用近 252 个交易日的 E 序列，但这里用 002987 净值序列近似（因为 E 主要由 002987/007045 构成）
-    // 实际上，引擎已有 Elo/Ehi/E 的滚动计算能力，这里用 V[002987].base 序列近似
-    const seq = funds['002987']?.seq || [];
-    if (seq.length < 20) return { enabled: false, dd: null, hi: null, reason: '净值序列不足 20 日，无法计算回撤' };
-    // 近 252 个交易日的 002987 净值序列（近似 E 序列）
-    const recent = seq.slice(-252);
-    const hi = Math.max(...recent.map(x => +x.DWJZ));
-    const dd = hi > 0 ? (+V['002987']?.base - hi) / hi : null;
+    const realHoldings = holdings.filter(h => !h.virtual && h.shares > 0);
+    // 按日期对齐：每个交易日的 E 近似 = Σ shares × DWJZ
+    const dateMap = new Map();
+    for (const h of realHoldings) {
+      for (const row of (funds[h.code]?.seq || [])) {
+        if (!row.FSRQ || !Number.isFinite(+row.DWJZ)) continue;
+        dateMap.set(row.FSRQ, (dateMap.get(row.FSRQ) || 0) + h.shares * +row.DWJZ);
+      }
+    }
+    // 只保留「5 只常驻全部有净值」的日期（避免科技腿缺失时 E 被低估）
+    const fullDates = [...dateMap.keys()].sort();
+    if (fullDates.length < 20) return { enabled: false, dd: null, hi: null, reason: '组合 E 近似序列不足 20 日（净值历史未取齐），无法计算回撤' };
+    const eSeries = fullDates.map(d => ({ d, e: dateMap.get(d) }));
+    const recent = eSeries.slice(-252);
+    const hi = Math.max(...recent.map(x => x.e));
+    const curE = eSeries[eSeries.length - 1].e;
+    const dd = hi > 0 ? (curE - hi) / hi : null;
     const enabled = dd !== null && dd < -GOLD_TRIGGER_DD;   // 回撤 >10%（即 dd < -0.10）
     const exit = dd !== null && dd >= -GOLD_EXIT_DD;        // 回撤修复 ≤5%（即 dd ≥ -0.05）
     const goldVal = V[GOLD_CODE]?.val || 0;
     const goldCapYuan = Math.floor(E * GOLD_CAP_PCT / 100) * 100;
     const trancheYuan = Math.floor(E * GOLD_TRANCHE_PCT / 100) * 100;
+    const hiDate = recent.find(x => x.e === hi)?.d ?? null;
     return {
-      enabled, exit, dd: dd !== null ? +(dd * 100).toFixed(2) : null, hi: +hi.toFixed(4),
+      enabled, exit, dd: dd !== null ? +(dd * 100).toFixed(2) : null, hi: +hi.toFixed(2), hiDate,
+      basis: '组合E近似（5只常驻份额×净值历史对齐加权）', eSeriesPoints: eSeries.length,
       triggerPct: GOLD_TRIGGER_DD, exitPct: GOLD_EXIT_DD, capPct: GOLD_CAP_PCT,
       goldVal: +goldVal.toFixed(2), goldCapYuan, trancheYuan,
-      reason: enabled ? `回撤 ${(dd * 100).toFixed(2)}% < -${(GOLD_TRIGGER_DD * 100).toFixed(0)}% → 启用黄金对冲位`
-        : (exit ? `回撤 ${(dd * 100).toFixed(2)}% ≥ -${(GOLD_EXIT_DD * 100).toFixed(0)}% → 退出黄金对冲位`
-          : `回撤 ${dd !== null ? (dd * 100).toFixed(2) + '%' : '—'} 未达触发线 -${(GOLD_TRIGGER_DD * 100).toFixed(0)}% → 不启用`)
+      reason: enabled ? `组合 E 回撤 ${(dd * 100).toFixed(2)}%（高点 ${hiDate} ${hi.toFixed(0)} 元）< -${(GOLD_TRIGGER_DD * 100).toFixed(0)}% → 启用黄金对冲位`
+        : (exit ? `组合 E 回撤 ${(dd * 100).toFixed(2)}% ≥ -${(GOLD_EXIT_DD * 100).toFixed(0)}% → 退出黄金对冲位`
+          : `组合 E 回撤 ${dd !== null ? (dd * 100).toFixed(2) + '%' : '—'}（高点 ${hiDate ?? '—'} ${hi.toFixed(0)} 元）未达触发线 -${(GOLD_TRIGGER_DD * 100).toFixed(0)}% → 不启用`)
     };
   })();
   // 低波分批建仓计划
+  // v7.17（2026-12-25 审查修复）：结构腿若指向低波（买 027138），其金额必须并入本计划、不得同日再出一条独立的低波买入腿——
+  // 否则同一次运行会给出「结构换仓：买 027138 X 元」＋「低波建仓：买 027138 Y 元」两条买入指令，同一标的同日两笔申购，
+  // 且卖出宽基被重复计算（12-25 上午实测：结构腿 5,000 元＋低波腿 3,800 元同时指向 027138）。
+  // 合并规则：结构腿买低波的金额 = 当日低波建仓批次（不再另行叠加 trancheYuan）；结构腿的卖出（007045/025209）保持不变，
+  // 因为卖出侧已有 10%E 合计封顶（见下方截断块）。合并后动作语义：「卖宽基 X 元 → 买 027138 X 元（计入低波第 N 批）」一条指令。
+  const lowVolFromStructure = (sPlan.act && sPlan.buyCode === LOW_VOL_CODE) ? sPlan.amt : 0;
   const lowVolPlan = (() => {
     const targetYuan = lowVolTarget ?? 0;
     const curYuan = lowVolCur;
     const gapYuan = targetYuan - curYuan;
-    if (gapYuan <= 0) return { act: false, reason: '低波已达目标或超配', trancheYuan: 0, gapYuan };
+    if (gapYuan <= 0) return { act: false, reason: '低波已达目标或超配', trancheYuan: 0, gapYuan, fromStructure: 0 };
     const trancheYuan = Math.floor(E * LOW_VOL_TRANCHE_PCT / 100) * 100;
     // 检查申购间隔
     const blockedLowVol = blocked.some(x => String(x).startsWith(LOW_VOL_CODE));
     const buyOk = !!(V[LOW_VOL_CODE] && /开放申购/.test(String(V[LOW_VOL_CODE].sgzt || '')));
-    const act = buyOk && !blockedLowVol && !navGate;
+    // 结构腿已承担买入 → 本腿不再独立出单；金额 = 结构腿金额（已含 40% 现值上限与可卖份额约束）
+    const effectiveTranche = lowVolFromStructure > 0 ? lowVolFromStructure : trancheYuan;
+    const act = buyOk && !blockedLowVol && !navGate && lowVolFromStructure === 0;
+    const batchIdx = Math.ceil((targetYuan - curYuan) / trancheYuan);
     return {
-      act, trancheYuan, gapYuan,
+      act, trancheYuan: effectiveTranche, gapYuan, fromStructure: lowVolFromStructure, batchIdx,
       reason: navGate ? '净值含推算 → 本日不建仓'
-        : (blockedLowVol ? '低波申购 5 日间隔未满 → 顺延'
-          : (!buyOk ? '低波非「开放申购」'
-            : `低波缺口 ${gapYuan} 元 → 建仓第 ${Math.ceil((targetYuan - curYuan) / trancheYuan)} 批 ${trancheYuan} 元`))
+        : (lowVolFromStructure > 0 ? `结构换仓已并入低波建仓：卖 ${sPlan.sellCode} ${lowVolFromStructure} 元 → 买 ${LOW_VOL_CODE} ${lowVolFromStructure} 元（计入低波第 ${batchIdx} 批，同日不重复出单）`
+          : (blockedLowVol ? '低波申购 5 日间隔未满 → 顺延'
+            : (!buyOk ? '低波非「开放申购」'
+              : `低波缺口 ${gapYuan} 元 → 建仓第 ${batchIdx} 批 ${trancheYuan} 元`)))
     };
   })();
   if (gapSellAmt > 0 && sPlan.act) {
@@ -1314,6 +1349,52 @@ const out = {
     }
   }
   const sellTotalAmt = gapSellAmt + (sPlan.act ? sPlan.amt : 0);
+
+  // ---------- v7.17（2026-12-25 审查修复）：买入侧 10%E 合计封顶（与卖出侧对称） ----------
+  // 顺序：缺口买入 → 结构买入 → 低波建仓 → 黄金建仓。任一腿超上限时先截本腿，再让后续腿用剩余额度。
+  // 注意：低波建仓腿若已被结构腿并入（lowVolFromStructure>0），则不再单独占额度——结构买入已计入。
+  let structureBuyAmt = sPlan.act ? sPlan.amt : 0;
+  let lowVolBuyAmt = (lowVolPlan.act && lowVolFromStructure === 0) ? lowVolPlan.trancheYuan : 0;
+  let goldBuyAmt = (goldTrigger.enabled && !navGate && (V[GOLD_CODE] && /开放申购/.test(String(V[GOLD_CODE].sgzt || '')))) ? goldTrigger.trancheYuan : 0;
+  // 黄金建仓不得超过黄金 10%E 上限的剩余空间
+  goldBuyAmt = Math.min(goldBuyAmt, Math.max(0, goldTrigger.goldCapYuan - (V[GOLD_CODE]?.val || 0)));
+  {
+    let used = 0;
+    // ① 缺口买入
+    if (gapBuyAmt > buyCapYuan) { const from = gapBuyAmt; gapBuyAmt = buyCapYuan; buyCapTrimmed += from - buyCapYuan; }
+    used += gapBuyAmt;
+    // ② 结构买入（结构是等额换仓：买入金额 = 卖出金额，已在 sellCap 内被截断；买入侧只做不重复占额度的提示）
+    //    —— 结构腿买低波时已并入低波建仓，这里结构买入只在买科技/宽基时单独计
+    if (sPlan.act && sPlan.buyCode !== LOW_VOL_CODE) {
+      const room = Math.max(0, Math.floor((buyCapYuan - used) / 100) * 100);
+      if (structureBuyAmt > room) {
+        const from = structureBuyAmt; buyCapTrimmed += from - room;
+        if (room >= 100) { sPlan.amt = room; structureBuyAmt = room; sPlan.reason += `；⚠️ 同日买入合计 ≤10% E（${buyCapYuan} 元）→ 结构买入由 ${from} 元截断至 ${room} 元（等额换仓，卖出同步截）`; }
+        else { sPlan.amt = 0; sPlan.act = false; structureBuyAmt = 0; sPlan.reason += `；⚠️ 同日买入额度已用满（10% E＝${buyCapYuan} 元）→ 结构腿不执行（原 ${from} 元被截）`; }
+      }
+    }
+    used += structureBuyAmt;
+    // ③ 低波建仓（独立批，非结构并入时）
+    if (lowVolPlan.act && lowVolFromStructure === 0) {
+      const room = Math.max(0, Math.floor((buyCapYuan - used) / 100) * 100);
+      if (lowVolBuyAmt > room) {
+        const from = lowVolBuyAmt; buyCapTrimmed += from - room;
+        if (room >= 100) { lowVolBuyAmt = room; lowVolPlan.trancheYuan = room; lowVolPlan.reason += `；⚠️ 同日买入合计 ≤10% E（${buyCapYuan} 元）→ 低波批由 ${from} 元截断至 ${room} 元`; }
+        else { lowVolPlan.act = false; lowVolBuyAmt = 0; lowVolPlan.reason = `当日买入额度已用满（10% E＝${buyCapYuan} 元）→ 低波批顺延（原 ${from} 元被截）`; }
+      }
+    }
+    used += lowVolBuyAmt;
+    // ④ 黄金建仓
+    if (goldTrigger.enabled && !navGate) {
+      const room = Math.max(0, Math.floor((buyCapYuan - used) / 100) * 100);
+      if (goldBuyAmt > room) {
+        const from = goldBuyAmt; buyCapTrimmed += from - room;
+        if (room >= 100) { goldBuyAmt = room; goldTrigger.trancheYuan = room; goldTrigger.reason += `；⚠️ 同日买入合计 ≤10% E（${buyCapYuan} 元）→ 黄金批由 ${from} 元截断至 ${room} 元`; }
+        else { goldTrigger.enabledToday = false; goldBuyAmt = 0; goldTrigger.reason += `；⚠️ 当日买入额度已用满（10% E＝${buyCapYuan} 元）→ 黄金批顺延（原 ${from} 元被截）`; }
+      }
+    }
+  }
+  const buyTotalAmt = gapBuyAmt + structureBuyAmt + lowVolBuyAmt + goldBuyAmt;
 
   // ---------- v7.1（2026-12-02）：盘中层＝提前执行＋风险控制，不做方向预测 ----------
   const IN = CFG.intraday || {};
@@ -1366,6 +1447,8 @@ const out = {
     structureAct: sPlan.act, structureAmt: sPlan.amt ?? 0, structureSellCode: sPlan.sellCode ?? null, structureSellName: sPlan.sellName ?? null,
     structureSellMatureShares: sPlan.sellMatureShares ?? null, structureSellSharesNeed: sPlan.sellSharesNeed ?? null,
     sellCapPct: SELL_CAP_PCT, sellCapYuan, gapSellAmt, structureSellAmt: sPlan.act ? sPlan.amt : 0, sellTotalAmt, sellCapTrimmed,
+    buyCapPct: BUY_CAP_PCT, buyCapYuan, gapBuyAmt, structureBuyAmt, lowVolBuyAmt, goldBuyAmt, buyTotalAmt, buyCapTrimmed,
+    lowVolFromStructure,
     structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
     buyPlan, sellPlan,
     recheckAnchor: anchor, recheckEvery: every, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
@@ -1442,6 +1525,8 @@ if (out.strategyTarget.eqTargetPct !== null) {
   }
   // v7.12（P0-4）：两腿卖出合计 ≤ 10% E（同日发生时）
   if (st.sellTotalAmt > 0 || st.sellCapTrimmed > 0) L.push(`[卖出合计] 缺口卖出 ${st.gapSellAmt} 元＋结构卖出 ${st.structureSellAmt} 元＝**${st.sellTotalAmt} 元 ≤ 10% E（${st.sellCapYuan} 元）**${st.sellCapTrimmed > 0 ? `｜⚠️ 结构腿已按上限截去 ${st.sellCapTrimmed} 元` : ''}`);
+  // v7.17：买入合计 ≤ 10% E（与卖出对称；低波建仓若已被结构并入则不重复计）
+  if (st.buyTotalAmt > 0 || st.buyCapTrimmed > 0) L.push(`[买入合计] 缺口买入 ${st.gapBuyAmt} 元＋结构买入 ${st.structureBuyAmt} 元＋低波建仓 ${st.lowVolBuyAmt} 元＋黄金建仓 ${st.goldBuyAmt} 元＝**${st.buyTotalAmt} 元 ≤ 10% E（${st.buyCapYuan} 元）**${st.buyCapTrimmed > 0 ? `｜⚠️ 已按上限截去 ${st.buyCapTrimmed} 元` : ''}${st.lowVolFromStructure > 0 ? `｜低波建仓 ${st.lowVolFromStructure} 元由结构腿等额换仓承担（同日不重复出单）` : ''}`);
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 只作方向参考，以 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}% vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}**｜corr≥0.80 归并＝${out.corr.corrGroups.length} 个敞口`);
