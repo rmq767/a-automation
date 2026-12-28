@@ -47,6 +47,15 @@
     "lowVolCode": "027138",
     "lowVolTranchePct": 0.05,
     "lowVolTrancheIntervalDays": 5,
+    "lowVolBankWeight": 0.545,
+    "bankValuation": {
+      "pbPctFen5y": 0.96,
+      "divYieldPct": 4.21,
+      "lowVolPbPctFen10y": 0.9077,
+      "ref512890DrawdownFromHigh250d": 0.0165,
+      "asOf": "2026-11-30",
+      "source": "华夏基金指数页 2026-11-30（申万一级行业权重）；中证银行 PB 0.75、近5年分位 96%~99%；红利低波 PB 0.88、近10年分位 90.77%；512890 距历史高点 -1.65%"
+    },
     "goldCode": "000217",
     "goldTriggerDrawdown": 0.1,
     "goldExitDrawdown": 0.05,

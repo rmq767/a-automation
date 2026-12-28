@@ -1301,29 +1301,55 @@ const out = {
   // 且卖出宽基被重复计算（12-25 上午实测：结构腿 5,000 元＋低波腿 3,800 元同时指向 027138）。
   // 合并规则：结构腿买低波的金额 = 当日低波建仓批次（不再另行叠加 trancheYuan）；结构腿的卖出（007045/025209）保持不变，
   // 因为卖出侧已有 10%E 合计封顶（见下方截断块）。合并后动作语义：「卖宽基 X 元 → 买 027138 X 元（计入低波第 N 批）」一条指令。
-  const lowVolFromStructure = (sPlan.act && sPlan.buyCode === LOW_VOL_CODE) ? sPlan.amt : 0;
+  const lowFromStructure = (sPlan.act && sPlan.buyCode === LOW_VOL_CODE) ? sPlan.amt : 0;
+  // v7.18（2026-12-28）：批次大小按银行估值分位分档（证据：H30269 银行权重 54.52%、中证银行 PB 近5年分位 96%~99%、红利低波 PB 近10年分位 90.77%、512890 距高点 -1.65%；回测样本仅 3 个入场点）
+  const BANK_VAL = ST.bankValuation || {};
+  const BANK_WEIGHT = ST.lowVolBankWeight ?? 0.545;
+  const snapAsOf = BANK_VAL.asOf ? new Date(BANK_VAL.asOf) : null;
+  const snapAgeDays = snapAsOf ? Math.floor((Date.now() - snapAsOf.getTime()) / 86400000) : null;
+  const snapStale = snapAgeDays !== null && snapAgeDays > 30;
+  const k512890 = kl['1.512890'] || [];
+  const recent512890 = k512890.slice(-250);
+  const high512890 = recent512890.length ? Math.max(...recent512890.map(x => x.c)) : null;
+  const last512890 = k512890.length ? k512890[k512890.length - 1].c : null;
+  const dd512890 = (high512890 && last512890) ? (last512890 - high512890) / high512890 : null;
+  const recoverBankPb = (BANK_VAL.pbPctFen5y ?? 1) < 0.80;
+  const recoverLowVolPb = (BANK_VAL.lowVolPbPctFen10y ?? 1) < 0.70;
+  const recoverDd512890 = dd512890 !== null && dd512890 <= -0.08;
+  const recoverTriggered = recoverBankPb || recoverLowVolPb || recoverDd512890;
+  const bankPbPct = BANK_VAL.pbPctFen5y ?? 1;
+  const trancheTier = recoverTriggered ? 5000 : (bankPbPct > 0.90 ? 3000 : 5000);
   const lowVolPlan = (() => {
     const targetYuan = lowVolTarget ?? 0;
     const curYuan = lowVolCur;
     const gapYuan = targetYuan - curYuan;
     if (gapYuan <= 0) return { act: false, reason: '低波已达目标或超配', trancheYuan: 0, gapYuan, fromStructure: 0 };
-    const trancheYuan = Math.floor(E * LOW_VOL_TRANCHE_PCT / 100) * 100;
+    // v7.18：批次大小由银行分位分档决定（不再固定 5%E）
+    const trancheYuan = trancheTier;
     // 检查申购间隔
     const blockedLowVol = blocked.some(x => String(x).startsWith(LOW_VOL_CODE));
     const buyOk = !!(V[LOW_VOL_CODE] && /开放申购/.test(String(V[LOW_VOL_CODE].sgzt || '')));
     // 结构腿已承担买入 → 本腿不再独立出单；金额 = 结构腿金额（已含 40% 现值上限与可卖份额约束）
-    const effectiveTranche = lowVolFromStructure > 0 ? lowVolFromStructure : trancheYuan;
-    const act = buyOk && !blockedLowVol && !navGate && lowVolFromStructure === 0;
+    const effectiveTranche = lowFromStructure > 0 ? lowFromStructure : trancheYuan;
+    const act = buyOk && !blockedLowVol && !navGate && lowFromStructure === 0;
     const batchIdx = Math.ceil((targetYuan - curYuan) / trancheYuan);
+    const tierReason = recoverTriggered
+      ? `恢复条件成立（银行PB ${(bankPbPct*100).toFixed(0)}%<80%=${recoverBankPb}／低波PB ${((BANK_VAL.lowVolPbPctFen10y??0)*100).toFixed(1)}%<70%=${recoverLowVolPb}／512890回撤 ${dd512890!==null?(dd512890*100).toFixed(2)+'%':'—'}≥8%=${recoverDd512890}）→ 批次回到 ${trancheTier} 元档`
+      : (bankPbPct > 0.90 ? `银行 PB 分位 ${(bankPbPct*100).toFixed(0)}% >90% → 压降档每批 ${trancheTier} 元` : `银行 PB 分位 ${(bankPbPct*100).toFixed(0)}% → 正常档每批 ${trancheTier} 元`);
     return {
-      act, trancheYuan: effectiveTranche, gapYuan, fromStructure: lowVolFromStructure, batchIdx,
+      act, trancheYuan: effectiveTranche, gapYuan, fromStructure: lowFromStructure, batchIdx, trancheTier,
+      bankPbPct, recoverTriggered, snapStale, snapAgeDays,
       reason: navGate ? '净值含推算 → 本日不建仓'
-        : (lowVolFromStructure > 0 ? `结构换仓已并入低波建仓：卖 ${sPlan.sellCode} ${lowVolFromStructure} 元 → 买 ${LOW_VOL_CODE} ${lowVolFromStructure} 元（计入低波第 ${batchIdx} 批，同日不重复出单）`
+        : (lowFromStructure > 0 ? `结构换仓已并入低波建仓：卖 ${sPlan.sellCode} ${lowFromStructure} 元 → 买 ${LOW_VOL_CODE} ${lowFromStructure} 元（计入低波第 ${batchIdx} 批，同日不重复出单；${tierReason}）`
           : (blockedLowVol ? '低波申购 5 日间隔未满 → 顺延'
             : (!buyOk ? '低波非「开放申购」'
-              : `低波缺口 ${gapYuan} 元 → 建仓第 ${batchIdx} 批 ${trancheYuan} 元`)))
+              : `低波缺口 ${gapYuan} 元 → 建仓第 ${batchIdx} 批 ${trancheYuan} 元（${tierReason}${snapStale ? `；⚠️ 银行估值快照已陈旧 ${snapAgeDays} 天（>30 天），批次分档可能失真` : ''}`)))
     };
   })();
+  // v7.18：银行敞口计算（宽基腿银行权重×宽基市值 + 低波腿×0.545）占 E 的比例
+  const WIDE_BANK_WEIGHT = 0.15; // 沪深300 银行权重（近似，申万一级）
+  const bankExposureYuan = (wideCur * WIDE_BANK_WEIGHT) + (lowVolCur * BANK_WEIGHT);
+  const bankExposurePp = E > 0 ? (bankExposureYuan / E) * 100 : 0;
   if (gapSellAmt > 0 && sPlan.act) {
     // ① 缺口腿本身已超上限 → 先截缺口腿（护栏优先于「单笔 ≤ 缺口 50%」）
     if (gapSellAmt > sellCapYuan) {
@@ -1352,9 +1378,9 @@ const out = {
 
   // ---------- v7.17（2026-12-25 审查修复）：买入侧 10%E 合计封顶（与卖出侧对称） ----------
   // 顺序：缺口买入 → 结构买入 → 低波建仓 → 黄金建仓。任一腿超上限时先截本腿，再让后续腿用剩余额度。
-  // 注意：低波建仓腿若已被结构腿并入（lowVolFromStructure>0），则不再单独占额度——结构买入已计入。
+  // 注意：低波建仓腿若已被结构腿并入（lowFromStructure>0），则不再单独占额度——结构买入已计入。
   let structureBuyAmt = sPlan.act ? sPlan.amt : 0;
-  let lowVolBuyAmt = (lowVolPlan.act && lowVolFromStructure === 0) ? lowVolPlan.trancheYuan : 0;
+  let lowVolBuyAmt = (lowVolPlan.act && lowFromStructure === 0) ? lowVolPlan.trancheYuan : 0;
   let goldBuyAmt = (goldTrigger.enabled && !navGate && (V[GOLD_CODE] && /开放申购/.test(String(V[GOLD_CODE].sgzt || '')))) ? goldTrigger.trancheYuan : 0;
   // 黄金建仓不得超过黄金 10%E 上限的剩余空间
   goldBuyAmt = Math.min(goldBuyAmt, Math.max(0, goldTrigger.goldCapYuan - (V[GOLD_CODE]?.val || 0)));
@@ -1375,7 +1401,7 @@ const out = {
     }
     used += structureBuyAmt;
     // ③ 低波建仓（独立批，非结构并入时）
-    if (lowVolPlan.act && lowVolFromStructure === 0) {
+    if (lowVolPlan.act && lowFromStructure === 0) {
       const room = Math.max(0, Math.floor((buyCapYuan - used) / 100) * 100);
       if (lowVolBuyAmt > room) {
         const from = lowVolBuyAmt; buyCapTrimmed += from - room;
@@ -1448,7 +1474,7 @@ const out = {
     structureSellMatureShares: sPlan.sellMatureShares ?? null, structureSellSharesNeed: sPlan.sellSharesNeed ?? null,
     sellCapPct: SELL_CAP_PCT, sellCapYuan, gapSellAmt, structureSellAmt: sPlan.act ? sPlan.amt : 0, sellTotalAmt, sellCapTrimmed,
     buyCapPct: BUY_CAP_PCT, buyCapYuan, gapBuyAmt, structureBuyAmt, lowVolBuyAmt, goldBuyAmt, buyTotalAmt, buyCapTrimmed,
-    lowVolFromStructure,
+    lowFromStructure,
     structureBuyCode: sPlan.buyCode ?? null, structureBuyName: sPlan.buyName ?? null, structureReason: sPlan.reason,
     buyPlan, sellPlan,
     recheckAnchor: anchor, recheckEvery: every, tradingDaysSinceCheck: nSince, isRecheckDay, nextCheckInDays: nextInDays,
@@ -1459,9 +1485,17 @@ const out = {
     targetYuan: lowVolTarget, curYuan: +lowVolCur.toFixed(0), gapYuan: +(lowVolTarget - lowVolCur).toFixed(0),
     trancheYuan: lowVolPlan.trancheYuan, trancheIdx: Math.ceil((lowVolTarget - lowVolCur) / lowVolPlan.trancheYuan),
     shares: lowVolPlan.trancheYuan > 0 && V[LOW_VOL_CODE]?.est ? Math.floor(lowVolPlan.trancheYuan / V[LOW_VOL_CODE].est) : 0,
-    act: lowVolPlan.act, reason: lowVolPlan.reason
+    act: lowVolPlan.act, reason: lowVolPlan.reason,
+    trancheTier: lowVolPlan.trancheTier, bankPbPct: lowVolPlan.bankPbPct,
+    recoverTriggered: lowVolPlan.recoverTriggered, snapStale: lowVolPlan.snapStale, snapAgeDays: lowVolPlan.snapAgeDays
   };
   out.goldTrigger = goldTrigger;
+  // v7.18：银行敞口输出
+  out.bankExposure = {
+    bankYuan: +bankExposureYuan.toFixed(0), bankPp: +bankExposurePp.toFixed(1),
+    lowVolBankWeight: BANK_WEIGHT, wideBankWeight: WIDE_BANK_WEIGHT,
+    snapStale, snapAgeDays
+  };
 }
 // v7.12（2026-12-16 审计 P0-2）：补做（--asof P）的 calc 写到**独立文件** `.tmp_calc_<P>.json`，
 // 绝不覆盖当日 `.tmp_calc.json`——否则后续 _检查报告 会拿「日期字段=T、内容=P」的 calc 去核对，恒误报。
@@ -1526,7 +1560,9 @@ if (out.strategyTarget.eqTargetPct !== null) {
   // v7.12（P0-4）：两腿卖出合计 ≤ 10% E（同日发生时）
   if (st.sellTotalAmt > 0 || st.sellCapTrimmed > 0) L.push(`[卖出合计] 缺口卖出 ${st.gapSellAmt} 元＋结构卖出 ${st.structureSellAmt} 元＝**${st.sellTotalAmt} 元 ≤ 10% E（${st.sellCapYuan} 元）**${st.sellCapTrimmed > 0 ? `｜⚠️ 结构腿已按上限截去 ${st.sellCapTrimmed} 元` : ''}`);
   // v7.17：买入合计 ≤ 10% E（与卖出对称；低波建仓若已被结构并入则不重复计）
-  if (st.buyTotalAmt > 0 || st.buyCapTrimmed > 0) L.push(`[买入合计] 缺口买入 ${st.gapBuyAmt} 元＋结构买入 ${st.structureBuyAmt} 元＋低波建仓 ${st.lowVolBuyAmt} 元＋黄金建仓 ${st.goldBuyAmt} 元＝**${st.buyTotalAmt} 元 ≤ 10% E（${st.buyCapYuan} 元）**${st.buyCapTrimmed > 0 ? `｜⚠️ 已按上限截去 ${st.buyCapTrimmed} 元` : ''}${st.lowVolFromStructure > 0 ? `｜低波建仓 ${st.lowVolFromStructure} 元由结构腿等额换仓承担（同日不重复出单）` : ''}`);
+  if (st.buyTotalAmt > 0 || st.buyCapTrimmed > 0) L.push(`[买入合计] 缺口买入 ${st.gapBuyAmt} 元＋结构买入 ${st.structureBuyAmt} 元＋低波建仓 ${st.lowVolBuyAmt} 元＋黄金建仓 ${st.goldBuyAmt} 元＝**${st.buyTotalAmt} 元 ≤ 10% E（${st.buyCapYuan} 元）**${st.buyCapTrimmed > 0 ? `｜⚠️ 已按上限截去 ${st.buyCapTrimmed} 元` : ''}${st.lowFromStructure > 0 ? `｜低波建仓 ${st.lowFromStructure} 元由结构腿等额换仓承担（同日不重复出单）` : ''}`);
+  // v7.18：银行敞口披露（宽基腿×15% + 低波腿×54.5%）占 E 的比例
+  if (out.bankExposure) L.push(`[银行敞口] 宽基腿银行权重 15%×宽基 ${out.strategyTarget.wideCurYuan} 元＋低波腿银行权重 ${(out.bankExposure.lowVolBankWeight*100).toFixed(1)}%×低波 ${out.strategyTarget.lowVolCurYuan} 元＝${out.bankExposure.bankYuan.toFixed(0)} 元，占 E **${out.bankExposure.bankPp.toFixed(1)}%**${out.bankExposure.snapStale ? `｜⚠️ 银行估值快照已陈旧 ${out.bankExposure.snapAgeDays} 天（>30 天），批次分档可能失真` : ''}`);
 }
 L.push(`[复核] 锚 ${out.strategyTarget.recheckAnchor || '未设'}｜已过 ${out.strategyTarget.tradingDaysSinceCheck === null ? '—' : out.strategyTarget.tradingDaysSinceCheck + ' 个交易日'}｜${(out.strategyTarget.recheckEvery ?? 20) <= 1 ? '**复核日闸门已取消（v6.3，每交易日按差额判定）**' : (out.strategyTarget.isRecheckDay === null ? '无法判断（日K不足）' : (out.strategyTarget.isRecheckDay ? '**今天是复核日**' : '非复核日，还需 ' + out.strategyTarget.nextCheckInDays + ' 个交易日'))}`);
 if (out.corr.portVol !== null) L.push(`[相关] 基金间近 ${out.corr.win} 日共同样本 ${out.corr.nUsed} 个交易日（净值点 ${out.corr.navPts}${out.corr.nUsed < 60 ? '；⚠️ 共同样本不足 60 日 → 只作方向参考，以 --navfull 为准' : ''}）｜组合日波动 ${out.corr.portVol}% vs 完全无关假设 ${out.corr.indepVol}%＝放大 ${(out.corr.portVol / out.corr.indepVol).toFixed(2)} 倍｜**等价独立标的数 ≈ ${out.corr.nEq}**｜corr≥0.80 归并＝${out.corr.corrGroups.length} 个敞口`);

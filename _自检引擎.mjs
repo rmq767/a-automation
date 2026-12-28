@@ -335,6 +335,45 @@ else {
     }
     if (navQueueMiss.length) bad('持仓代码全部进入净值取数队列', navQueueMiss.join('、'));
     else ok('持仓代码全部进入净值取数队列', '7/7（含低波虚拟 027138、黄金虚拟 000217）');
+    // v7.18：批次金额与银行分位档位一致
+    const lp = calc.lowVolPlan;
+    const bankPb = ST.bankValuation?.pbPctFen5y ?? 1;
+    if (!lp || lp.trancheTier === undefined) bad('低波批次银行分位档位', '缺 calc.lowVolPlan.trancheTier');
+    else {
+      const expectTier = lp.recoverTriggered ? 5000 : (bankPb > 0.90 ? 3000 : 5000);
+      if (lp.trancheTier === expectTier) ok('低波批次银行分位档位', `档位 ${lp.trancheTier} 元（银行PB ${(bankPb*100).toFixed(0)}%${lp.recoverTriggered ? '，恢复条件成立' : ''}）`);
+      else bad('低波批次银行分位档位', `calc 档位 ${lp.trancheTier} ≠ 预期 ${expectTier}（银行PB ${(bankPb*100).toFixed(0)}%）`);
+    }
+    // v7.18：恢复条件三条任一成立时批次回到 5,000
+    if (lp && lp.recoverTriggered !== undefined) {
+      if (lp.recoverTriggered && lp.trancheTier === 5000) ok('低波恢复条件触发批次', '恢复条件成立 → 批次回到 5,000 元档');
+      else if (!lp.recoverTriggered && lp.trancheTier !== 5000) ok('低波恢复条件触发批次', '恢复条件未成立 → 批次非 5,000 档（当前 ' + lp.trancheTier + '）');
+      else bad('低波恢复条件触发批次', `恢复条件=${lp.recoverTriggered} 但档位=${lp.trancheTier}，逻辑不一致`);
+    }
+    // v7.18：银行敞口计算独立复算一致
+    const be = calc.bankExposure;
+    if (!be) bad('银行敞口 calc 字段', '缺 calc.bankExposure');
+    else {
+      const wideCur = st.wideCurYuan || 0;
+      const lowVolCur = st.lowVolCurYuan || 0;
+      const wideBankW = be.wideBankWeight ?? 0.15;
+      const lowVolBankW = be.lowVolBankWeight ?? 0.545;
+      const expectYuan = wideCur * wideBankW + lowVolCur * lowVolBankW;
+      const expectPp = calc.E > 0 ? (expectYuan / calc.E) * 100 : 0;
+      if (close(be.bankYuan, expectYuan, 50) && close(be.bankPp, expectPp, 0.2)) ok('银行敞口独立复算', `${be.bankYuan.toFixed(0)} 元 / ${be.bankPp.toFixed(1)}%（复算 ${expectYuan.toFixed(0)} / ${expectPp.toFixed(1)}%）`);
+      else bad('银行敞口独立复算', `calc ${be.bankYuan.toFixed(0)} / ${be.bankPp.toFixed(1)}% ≠ 复算 ${expectYuan.toFixed(0)} / ${expectPp.toFixed(1)}%`);
+    }
+    // v7.18：快照陈旧检测生效
+    const snapAsOf = ST.bankValuation?.asOf;
+    if (!snapAsOf) bad('银行估值快照陈旧检测', '缺 _参数.json bankValuation.asOf');
+    else {
+      const snapAge = Math.floor((Date.now() - new Date(snapAsOf).getTime()) / 86400000);
+      const expectStale = snapAge > 30;
+      if (be && be.snapStale !== undefined) {
+        if (be.snapStale === expectStale) ok('银行估值快照陈旧检测', `快照 ${snapAsOf}（${snapAge} 天），陈旧=${expectStale}`);
+        else bad('银行估值快照陈旧检测', `calc.snapStale=${be.snapStale} ≠ 预期 ${expectStale}（${snapAge} 天）`);
+      } else bad('银行估值快照陈旧检测', 'calc.bankExposure 缺 snapStale 字段');
+    }
     // 三腿偏离判定口径：宽基偏离＝实际宽基占比 − 50%
     const wideDevExpect = +(((st.wideCurYuan || 0) / calc.E * 100) - (ST.wideShare ?? 0.5) * 100).toFixed(1);
     if (close(wideDevExpect, st.wideDevPp, 0.15)) ok('三腿偏离判定口径（宽基）', `calc ${st.wideDevPp}pp vs 复算 ${wideDevExpect}pp`);

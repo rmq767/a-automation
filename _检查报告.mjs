@@ -204,6 +204,17 @@ const V715_ENFORCE_FROM = '2026-12-25';
       if (/黄金|000217/.test(raw)) ok('黄金触发声明', `回撤 ${gt.dd ?? '—'}%｜${gt.enabled ? '启用' : (gt.exit ? '退出' : '不启用')}（${gt.reason}）`);
       else bad('黄金触发声明', `calc 已输出黄金触发状态（${gt.reason}），报告未出现「黄金」或 000217 → 新规则未落地`);
     }
+    // v7.18：银行敞口——报告必须出现「银行敞口」行，且数字与 calc 一致
+    const be = calc.bankExposure;
+    if (be) {
+      const beLine = lines.find(l => l.includes('[银行敞口]')) || '';
+      if (!beLine) bad('银行敞口声明', 'calc 已输出银行敞口（' + be.bankPp + '%），报告未出现 [银行敞口] 行 → v7.18 规则未落地');
+      else {
+        const expectPp = be.bankPp.toFixed(1);
+        if (beLine.includes(expectPp)) ok('银行敞口声明', `占 E ${expectPp}%（calc 一致）`);
+        else bad('银行敞口声明', `报告数字与 calc 不一致：报告 ${beLine.match(/占 E \*\*([\d.]+)%\*\*/)?.[1] ?? '—'}% vs calc ${expectPp}%`);
+      }
+    } else warn('银行敞口声明', 'calc 缺 bankExposure（引擎版本早于 v7.18）→ 跳过');
   }
 }
 {
