@@ -55,6 +55,19 @@ const RETIRED_KEYS = ['q2', 'drift', 'regimeB1', 'regimeB2', 'turnover', 'ladder
 const back = RETIRED_KEYS.filter(k => CFG[k] !== undefined || ST[k] !== undefined);
 if (back.length) bad('无已废止参数键', back.join(', '));
 else ok('无已废止参数键');
+// v7.19：refOf（β 回归参照）必须全部进入行情快照与日K取数队列——否则该只 β 回归配对恒 0、只能吃陈旧兜底值
+{
+  const refVals = [...new Set(Object.values(CFG.refOf || {}))];
+  const strip = c => String(c).replace(/^[01]\./, '');
+  const mkSet = new Set((CFG.observe?.mkSec || []).map(x => strip(x.em)));
+  const klSet = new Set((CFG.observe?.kline || []).map(strip));
+  const missMk = refVals.filter(c => !mkSet.has(c));
+  const missKl = refVals.filter(c => !klSet.has(c));
+  const missKeys = Object.entries(CFG.refOf || {}).filter(([, v]) => !v || !String(v).trim()).map(([k]) => k);
+  if (missMk.length || missKl.length || missKeys.length)
+    bad('参照标的取数覆盖', `refOf 参照未进 mkSec：${missMk.join(',') || '无'}；未进 kline：${missKl.join(',') || '无'}；refOf 自映射：${missKeys.join(',') || '无'}`);
+  else ok('参照标的取数覆盖', `${refVals.length} 个参照均在 mkSec 与 kline 队列（${refVals.join('/')}）`);
+}
 
 // ---------- C. 估值序列自身一致 ----------
 const DJF = rd('历史数据/沪深300估值-蛋卷.json');
