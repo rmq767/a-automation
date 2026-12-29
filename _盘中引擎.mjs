@@ -13,6 +13,8 @@
 //   已删除 Q1~Q5／B1-B2／左侧阶梯／定投分档／缺口分批／成交额门／f62-f184 资金门／252 日回撤闸门／55% 再平衡／14:45 盘中卡的**全部计算与摘要行**，
 //   旧键也不再读 _参数.json（参数文件同步清理）。取数、净值推算、相关矩阵、参照技术位等**纯读数**保留，但不参与动作。
 // 退出码：0 正常｜3 行情日K 三源覆盖不齐、或末根K线日期≠今天（非补做）→ 报告只能写「未能取到实时行情」，禁止给买卖动作
+// v7.20（2026-12-29）：新增 历史数据/基金净值历史.json——任何模式先并入本地净值历史再算（盘中也能按完整 252 日窗口算黄金回撤）；
+//   --navfull 且非补做时将各基金真实历史净值按日期合并落盘（只写 API 真实行）。
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -542,6 +544,46 @@ for (const h of holdings) {
   for (let pi = 1; pi <= NAV_PAGES; pi++) { const l = R[`n${h.code}${pi}`]?.d?.Data?.LSJZList; if (l && l.length) rows.push(...l); else if (pi === 1 || (NAV_FULL && R[`n${h.code}${pi}`] !== undefined)) pageFails++; }
   const clean = rows.filter(x => x.FSRQ).sort((a, b) => a.FSRQ < b.FSRQ ? 1 : -1);
   funds[h.code] = { latest: clean[0] || null, seq: clean.slice().reverse(), n: clean.length, pageFails };
+}
+// ---------- 6a. 净值历史本地落盘与合并（v7.20，2026-12-29）----------
+// 背景：盘中默认只取 3 页＝60 个净值点 → 黄金触发「近 252 交易日权益高点」实际只按 60 日窗口算；
+// 且净值历史不落盘，盘中/盘后口径不一致、无法复盘。现：任何模式先读本地历史并入 seq（按日期去重）；
+// --navfull 且非补做时再把各基金真实历史净值按日期合并落盘（只追加/覆盖真实 API 行，不写推算值）。
+const NAV_HIST_F = DIR + '历史数据/基金净值历史.json';
+let navHist = null;
+try { navHist = JSON.parse(fs.readFileSync(NAV_HIST_F, 'utf8')); } catch (e) { navHist = null; }
+if (!navHist || typeof navHist.data !== 'object' || navHist.data === null) navHist = { note: '', data: {} };
+for (const h of holdings) {
+  const loc = navHist.data[h.code] || {};
+  const have = new Set(funds[h.code].seq.map(x => x.FSRQ));
+  const extra = Object.keys(loc)
+    .filter(d => !have.has(d) && loc[d] && Number.isFinite(+loc[d].dwjz) && d <= today)
+    .sort()
+    .map(d => ({ FSRQ: d, DWJZ: String(loc[d].dwjz), JZZZL: loc[d].jzzzl ?? '' }));
+  if (extra.length) {
+    funds[h.code].seq = [...extra, ...funds[h.code].seq].sort((a, b) => a.FSRQ < b.FSRQ ? -1 : 1);
+    funds[h.code].n = funds[h.code].seq.length;
+  }
+}
+if (NAV_FULL && !IS_BACKFILL) {
+  let navHistChanged = false;
+  for (const h of holdings) {
+    const seq = funds[h.code].seq.filter(x => x.FSRQ && x.FSRQ <= today && Number.isFinite(+x.DWJZ));
+    if (!seq.length) continue;
+    const map = navHist.data[h.code] || {};
+    for (const x of seq) {
+      const dwjz = +(+x.DWJZ).toFixed(4);
+      const jz = x.JZZZL != null ? String(x.JZZZL) : '';
+      if (!map[x.FSRQ] || map[x.FSRQ].dwjz !== dwjz || map[x.FSRQ].jzzzl !== jz) { map[x.FSRQ] = { dwjz, jzzzl: jz }; navHistChanged = true; }
+    }
+    const ks = Object.keys(map).sort();
+    navHist.data[h.code] = ks.length > 1500 ? Object.fromEntries(ks.slice(-1500).map(d => [d, map[d]])) : map;
+  }
+  if (navHistChanged) {
+    navHist.note = '机器写入（_盘中引擎.mjs §6 段）：--navfull 且非补做时将各基金真实历史净值（日期 → {dwjz,jzzzl}）按日期合并落盘；盘中/补做只读不写。用于黄金触发「近252交易日权益高点」在盘中也有完整历史，并供复盘/回测复用。人工勿手改。';
+    navHist.updatedAt = new Date().toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' });
+    try { fs.writeFileSync(NAV_HIST_F, JSON.stringify(navHist)); } catch (e) { console.warn('⚠️ 净值历史落盘失败：' + e.message); }
+  }
 }
 // v7.12（2026-12-16 审计 P0-1）：navOK 语义修正。原 `every(h => funds[h.code].latest)` 只判「有净值行」，
 // 净值全是 T-1 ＋ β 推算时仍报「5/5 全部取到」并照算金额。现改为**只认当日真实净值**：

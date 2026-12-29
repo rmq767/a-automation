@@ -47,14 +47,15 @@
     "lowVolCode": "027138",
     "lowVolTranchePct": 0.05,
     "lowVolTrancheIntervalDays": 5,
-    "lowVolBankWeight": 0.545,
+    "lowVolBankWeight": 0.5721,
+    "lowVolBankWeightNote": "2026-12-29 改：0.545→0.5721。原值＝2026-11-30 调样前快照；新值＝2026-12-15 红利低波指数(H30269)调仓生效后中证指数公司披露的银行板块权重 57.21%（原 54.52% 提升 2.69pp，来源：中国基金报 2026-12 报道）。用于[银行敞口]行披露：低波腿×该权重。下次复核窗口＝2027-06 指数定期调样后。",
     "bankValuation": {
-      "pbPctFen5y": 0.96,
-      "divYieldPct": 4.21,
-      "lowVolPbPctFen10y": 0.9077,
-      "ref512890DrawdownFromHigh250d": 0.0165,
-      "asOf": "2026-11-30",
-      "source": "华夏基金指数页 2026-11-30（申万一级行业权重）；中证银行 PB 0.75、近5年分位 96%~99%；红利低波 PB 0.88、近10年分位 90.77%；512890 距历史高点 -1.65%"
+      "pbPctFen5y": 0.977,
+      "divYieldPct": 3.99,
+      "lowVolPbPctFen10y": 0.672,
+      "ref512890DrawdownFromHigh250d": 0.0087,
+      "asOf": "2026-12-28",
+      "source": "蛋卷 index_eva 周频序列本地复算 2026-12-29（中证银行 PB 近5年分位 97.7%、股息率 3.99%；红利低波 PB 近10年分位 67.2%）；512890 距 250 日高点 -0.87%（本地长历史日K，高点 1.271）"
     },
     "goldCode": "000217",
     "goldTriggerDrawdown": 0.1,

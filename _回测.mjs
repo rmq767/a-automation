@@ -42,7 +42,10 @@ const pbW = DJ.pb.map(x => ({ d: x.d, pb: x.pb }));
 const isTD = d => !!TV[d];
 const clean = s => s.filter(b => isTD(b.d));
 const wide = clean(WIDE), tech = clean(TECH);
-console.log(`数据：宽基510300 ${wide[0].d}→${wide[wide.length - 1].d}（${wide.length} 日）｜半导体512480 ${tech[0].d}→${tech[tech.length - 1].d}（${tech.length} 日）`);
+// v7.20（2026-12-29）：新增低波腿参照 512890（2019-01-18 起）与黄金参照 518880（2013-07-29 起）前复权长历史
+const LOWV = clean(loadSeries('日K-512890-长历史.json'));
+const GOLD = clean(loadSeries('日K-518880-长历史.json'));
+console.log(`数据：宽基510300 ${wide[0].d}→${wide[wide.length - 1].d}（${wide.length} 日）｜半导体512480 ${tech[0].d}→${tech[tech.length - 1].d}（${tech.length} 日）｜低波512890 ${LOWV[0].d}→${LOWV[LOWV.length - 1].d}（${LOWV.length} 日）｜黄金518880 ${GOLD[0].d}→${GOLD[GOLD.length - 1].d}（${GOLD.length} 日）`);
 
 // ---------------- 基础工具 ----------------
 const rets = s => s.map((b, i) => i === 0 ? 0 : (b.c / s[i - 1].c - 1));
@@ -174,6 +177,14 @@ const wIdx = new Map(wide.map((b, i) => [b.d, i])), ma200 = sma(wide, 200);
 const days = tech.map(b => b.d);
 const rW = days.map(d => { const j = wIdx.get(d); return (j == null || j === 0) ? 0 : wide[j].c / wide[j - 1].c - 1; });
 const rT = days.map((b, i) => i === 0 ? 0 : tech[i].c / tech[i - 1].c - 1);
+// v7.20：低波腿（512890）与黄金腿（518880）日收益，与 days 对齐
+const lvIdx = new Map(LOWV.map((b, i) => [b.d, i])), gdIdx = new Map(GOLD.map((b, i) => [b.d, i]));
+const rL = days.map(d => { const j = lvIdx.get(d); return (j == null || j === 0) ? 0 : LOWV[j].c / LOWV[j - 1].c - 1; });
+const rG = days.map(d => { const j = gdIdx.get(d); return (j == null || j === 0) ? 0 : GOLD[j].c / GOLD[j - 1].c - 1; });
+{
+  const missL = days.filter(d => !lvIdx.has(d)).length, missG = days.filter(d => !gdIdx.has(d)).length;
+  if (missL || missG) console.log(`⚠️ 长历史对齐缺口：512890 缺 ${missL} 日、518880 缺 ${missG} 日（按 0 收益处理）`);
+}
 // 2026-12-03 审计修复：新增 cashYield（现金收益，默认 0＝保持历史口径不变）、dampOf（按 PB 取趋势系数）、from（分段）
 function port(tierOf, label, o = {}) {
   const { wideS = 0.6, techS = 0.4, recheck = 20, band = 0.05, single = 0.5, damp = 0.55, fixed = null, cashYield = 0, dampOf = null, from = 0, quiet = false } = o;
@@ -202,6 +213,78 @@ function port(tierOf, label, o = {}) {
   if (!quiet) console.log(`| ${label} | ${row.cagr} | ${row.mdd} | ${row.calmar} | ${row.sw} |`);
   return row;
 }
+// ---------------- v7.20（2026-12-29）：三腿＋黄金条件对冲组合回测（真实 512890/518880 长历史） ----------------
+// 与 port() 同口径的权益调仓（每日复核、5pp 死区、单笔≤缺口50%、趋势折扣、硬顶50%），并加入：
+//   ① 低波腿 15%（512890 收益近似 027138）；② 黄金：E 回撤 >10% 启用、≤5% 退出、上限 10%E、每批 5%E、间隔 5 交易日、从现金出。
+// 费用按年费逐日计提（宽基 1.10% / 科技 0.76% / 低波 0.80% / 黄金 0.95%），现金 1.8%/年，换手单边 0.1%。
+function port3(tierOf, label, o = {}) {
+  const { wideS = 0.5, techS = 0.35, lowS = 0.15, gold = null, recheck = 1, band = 0.05, single = 0.5, damp = 0.55, cashYield = 0.018, from = 0, quiet = false } = o;
+  const FEE = { wide: 0.011, tech: 0.0076, low: 0.008, gold: 0.0095 };
+  let nav = 1, peak = 1, mdd = 0, ww = 0, wt = 0, wl = 0, wg = 0;
+  let trades = 0, goldBuys = 0, goldExits = 0, eqSum = 0, goldDays = 0;
+  const eHist = [];
+  let goldOn = false, lastGoldBuy = -999;
+  for (let i = from; i < days.length; i++) {
+    const cashW = 1 - ww - wt - wl - wg;
+    const fee = (ww * FEE.wide + wt * FEE.tech + wl * FEE.low + wg * FEE.gold) / TD;
+    const gross = ww * rW[i] + wt * rT[i] + wl * rL[i] + wg * rG[i] + cashW * cashYield / TD - fee;
+    nav *= (1 + gross);
+    const f = 1 + gross;
+    ww = ww * (1 + rW[i]) / f; wt = wt * (1 + rT[i]) / f; wl = wl * (1 + rL[i]) / f; wg = wg * (1 + rG[i]) / f;
+    const d = days[i];
+    eHist.push(nav * (ww + wt + wl));
+    peak = Math.max(peak, nav); mdd = Math.min(mdd, nav / peak - 1);
+    // 权益三腿调仓
+    if ((i - from) % recheck === 0) {
+      const p = pbPctAt(d), j = wIdx.get(d);
+      const eq = ww + wt + wl;
+      let tgt = p === null ? null : tierOf(p) * ((j != null && ma200[j] != null && wide[j].c >= ma200[j]) ? 1 : damp);
+      if (tgt !== null) tgt = Math.min(tgt, 0.5);
+      if (tgt !== null) {
+        const gap = tgt - eq;
+        if (Math.abs(gap) * 100 > band * 100) {
+          const step = Math.abs(gap) * single;
+          if (step >= 0.005) {
+            nav *= (1 - COST * step);
+            const nw = eq + Math.sign(gap) * step;
+            ww = nw * wideS; wt = nw * techS; wl = nw * lowS;
+            trades++;
+          }
+        }
+      }
+    }
+    // 黄金条件对冲位
+    if (gold) {
+      const eq = ww + wt + wl;
+      const rec = eHist.slice(-252);
+      const hi = Math.max(...rec);
+      const dd = hi > 0 ? (eHist[eHist.length - 1] - hi) / hi : 0;
+      if (goldOn && dd >= -gold.exit) {
+        if (wg > 1e-6) { nav *= (1 - COST * wg); wg = 0; goldExits++; trades++; }
+        goldOn = false; lastGoldBuy = -999;
+      } else if (goldOn && dd < -gold.trigger && wg < eq * gold.cap - 1e-9 && (i - lastGoldBuy) >= gold.interval) {
+        const add = Math.min(eq * gold.tranche, eq * gold.cap - wg);
+        if (add > 1e-6) { nav *= (1 - COST * add); wg += add; lastGoldBuy = i; goldBuys++; trades++; }
+      } else if (!goldOn && dd < -gold.trigger) {
+        const add = Math.min(eq * gold.tranche, eq * gold.cap);
+        if (add > 1e-6) { nav *= (1 - COST * add); wg += add; lastGoldBuy = i; goldBuys++; trades++; }
+        goldOn = true;
+      }
+      if (wg > 1e-6) goldDays++;
+    }
+    eqSum += ww + wt + wl;
+  }
+  const n = days.length - from;
+  const yrs = (days.length - 1 - from) / TD, cagr = Math.pow(nav, 1 / yrs) - 1;
+  const row = {
+    label, cagr: +(cagr * 100).toFixed(2), mdd: +(mdd * 100).toFixed(1),
+    calmar: mdd < 0 ? +(cagr / Math.abs(mdd)).toFixed(2) : null,
+    avgEq: +(eqSum / n * 100).toFixed(1), sw: +(trades / yrs).toFixed(1),
+    goldBuys, goldExits, goldPct: +(goldDays / n * 100).toFixed(0),
+  };
+  if (!quiet) console.log(`| ${label} | ${row.cagr} | ${row.mdd} | ${row.calmar ?? '—'} | ${row.avgEq} | ${row.sw} | ${gold ? `${goldBuys}买/${goldExits}卖｜在场 ${row.goldPct}%` : '—'} |`);
+  return row;
+}
 if (process.argv.includes('--live')) {
   console.log(`\n## 实盘模型组合回测（宽基60/科技40，${days[0]}→${days[days.length - 1]}）`);
   console.log('| 方案 | CAGR% | 最大回撤% | Calmar | 换手/年 |');
@@ -215,26 +298,38 @@ if (process.argv.includes('--live')) {
   port(liveTier, '实盘档位 结构 80/20', { wideS: 0.8, techS: 0.2 });
 }
 
-// ---------------- v7.15 新三腿模型回测（2026-12-25 新增） ----------------
-// 旧两腿：宽基 60% / 科技 40%（port() 默认 wideS=0.6, techS=0.4）
-// 新三腿：宽基 50% / 科技 35% / 低波 15%（低波用红利低波 512890 近似，无历史数据时用宽基 510300 近似）
-// 黄金：条件触发，权益回撤 >10% 启用，上限 10%E，回撤修复 ≤5% 退出（用黄金 ETF 518880 近似，无历史数据时用 0 收益近似）
+// ---------------- v7.15 三腿模型 + 黄金条件对冲回测（v7.20，2026-12-29 接入真实长历史） ----------------
+// 数据：低波＝512890 前复权（2019-01-18 起）、黄金＝518880 前复权（2013-07-29 起），已落盘 历史数据/日K-*-长历史.json。
+// 与现行规则同口径：宽50/科35/低波15（按比例同步调仓，低波分批建仓未逐笔模拟）、每日复核、5pp 死区、单笔≤缺口50%、
+// 趋势折扣 0.55、硬顶 50%；黄金＝E 回撤（相对近 252 交易日高点）>10% 启用、≤5% 退出、上限 10%E、每批 5%E、间隔 5 交易日、从现金出。
 if (process.argv.includes('--v715')) {
-  console.log(`\n## v7.15 新三腿模型回测（${days[0]}→${days[days.length - 1]}）`);
-  console.log('| 方案 | CAGR% | 最大回撤% | Calmar | 换手/年 |');
-  console.log('|---|---|---|---|---|');
-  // 旧两腿（基线）
-  port(liveTier, '旧两腿：宽60/科40 ×0.55', { wideS: 0.6, techS: 0.4 });
-  // 新三腿（低波用宽基近似，因为无红利低波历史数据）
-  port(liveTier, '新三腿：宽50/科35/低波15 ×0.55（低波≈宽基）', { wideS: 0.5, techS: 0.35 });
-  // 新三腿 + 黄金条件触发（简化：黄金收益=0，只作回撤对冲占位）
-  // 这里黄金逻辑无法在 port() 内实现，先输出旧 vs 新的对比
-  console.log('\n## v7.15 分批建仓 vs 一次性建仓（新三腿）');
-  console.log('| 方案 | CAGR% | 最大回撤% | Calmar | 换手/年 |');
-  console.log('|---|---|---|---|---|');
-  port(liveTier, '一次性建仓：宽50/科35/低波15', { wideS: 0.5, techS: 0.35 });
-  // 分批建仓在回测里无法直接模拟（需要逐日跟踪批次），先输出占位
-  port(liveTier, '分批建仓：宽50/科35/低波15（每批5%E、间隔5日）', { wideS: 0.5, techS: 0.35 });
+  const endD = days[days.length - 1];
+  const gRule = { trigger: 0.10, exit: 0.05, cap: 0.10, tranche: 0.05, interval: 5 };
+  console.log(`\n## v7.15 三腿＋黄金条件对冲回测（真实 512890/518880 长历史，${days[0]}→${endD}）`);
+  console.log('口径：权益三腿按比例同步调仓（低波分批建仓未逐笔模拟）｜每日复核、5pp 死区、单笔≤缺口50%、趋势折扣0.55、硬顶50%');
+  console.log('      黄金：权益(E)回撤相对近252交易日高点 >10% 启用、≤5% 退出，上限 10%E、每批 5%E、间隔 5 交易日、从现金出');
+  console.log('      费用：宽基1.10%/科技0.76%/低波0.80%/黄金0.95% 年费按权重逐日计提；现金 1.8%/年；换手单边 0.1%');
+  console.log('| 方案 | CAGR% | 最大回撤% | Calmar | 平均权益% | 交易/年 | 黄金批次 |');
+  console.log('|---|---|---|---|---|---|---|');
+  port3(liveTier, '旧两腿 宽60/科40（同费用口径基线）', { wideS: 0.6, techS: 0.4, lowS: 0 });
+  port3(liveTier, '新三腿 宽50/科35/低波15（不加黄金）', { wideS: 0.5, techS: 0.35, lowS: 0.15 });
+  port3(liveTier, '新三腿＋黄金条件触发（10%/5%，上限10%E）', { wideS: 0.5, techS: 0.35, lowS: 0.15, gold: gRule });
+  const from23 = days.findIndex(d => d >= '2023-01-01');
+  if (from23 > 0) {
+    console.log(`\n## 样本外 ${days[from23]}→${endD}｜同上口径`);
+    console.log('| 方案 | CAGR% | 最大回撤% | Calmar | 平均权益% | 交易/年 | 黄金批次 |');
+    console.log('|---|---|---|---|---|---|---|');
+    port3(liveTier, '旧两腿 宽60/科40', { wideS: 0.6, techS: 0.4, lowS: 0, from: from23 });
+    port3(liveTier, '新三腿 宽50/科35/低波15', { wideS: 0.5, techS: 0.35, lowS: 0.15, from: from23 });
+    port3(liveTier, '新三腿＋黄金条件触发', { wideS: 0.5, techS: 0.35, lowS: 0.15, gold: gRule, from: from23 });
+  }
+  console.log(`\n## 黄金触发阈值敏感性（三腿＋黄金，全段 ${days[0]}→${endD}）`);
+  console.log('| 触发/退出 | CAGR% | 最大回撤% | Calmar | 平均权益% | 交易/年 | 黄金批次 |');
+  console.log('|---|---|---|---|---|---|---|');
+  for (const [tr, ex] of [[0.08, 0.04], [0.10, 0.05], [0.12, 0.06], [0.15, 0.075]]) {
+    port3(liveTier, `${(tr * 100).toFixed(0)}% / ${(ex * 100).toFixed(1)}%`, { wideS: 0.5, techS: 0.35, lowS: 0.15, gold: { ...gRule, trigger: tr, exit: ex } });
+  }
+  console.log('注：用 ETF 前复权收盘价近似基金净值，未计申赎费与跟踪误差；样本窗口受 512480 起点限制（2019-06 起）。');
 }
 
 // ---------------- 底部区折扣网格（2026-12-03 审计新增，供 §7 12-28 复议） ----------------
