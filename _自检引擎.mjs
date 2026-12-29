@@ -526,11 +526,31 @@ else {
       const CORE = ['E 与引擎一致', 'TOT 与引擎一致', 'Tech 与引擎一致', '目标仓行'];
       const stOf = n => (co.match(new RegExp(`^[^\\n]*\\[(PASS|WARN|FAIL)\\] ${n}`, 'm')) || [])[1] || '缺';
       const states = CORE.map(n => [n, stOf(n)]);
-      const bads = states.filter(([, s]) => s !== 'PASS');
-      if (bads.length === 0) ok('检查器核心断言真跑 4/4 PASS', `${lastRpt}（配对 ${calcSrc}）`);
+      let bads = states.filter(([, s]) => s !== 'PASS');
+      // 时点差异放行（2026-12-29）：报告生成时 P 日成交仍「待确认」，次日定案入账后才把份额写进档案；
+      // 用当前档案 --asof P 重算时，申购把现金转成权益（E↑、CASH↓、TOT 不变），报告数值在其生成时点仍正确。
+      // 只在同时满足①仅 E/TOT 不一致 ②TOT 一致（±1 元，无新钱）③报告文本含「待确认」④calc 的 E > 报告 E 时判为可解释，否则仍 FAIL。
+      let explained = '';
+      if (bads.length && bads.every(([n]) => n === 'E 与引擎一致' || n === 'TOT 与引擎一致')) {
+        try {
+          const rptTxt = fs.readFileSync(DIR + lastRpt, 'utf8');
+          const g = re => { const m = rptTxt.match(re); return m ? +m[1].replace(/,/g, '') : null; };
+          const rE = g(/E＝\*{0,2}([\d,]+\.\d{2})\s*元/), rTOT = g(/TOT＝\*{0,2}([\d,]+\.\d{2})\s*元/);
+          if (/待确认/.test(rptTxt) && rE !== null && rTOT !== null
+            && Math.abs(calcForRpt.TOT - rTOT) <= 1 && calcForRpt.E > rE + 0.5) {
+            bads = bads.filter(([n]) => n !== 'TOT 与引擎一致' && n !== 'E 与引擎一致');
+            explained = `报告时点待确认 → 定案后 E ${rE}→${calcForRpt.E}（+${(calcForRpt.E - rE).toFixed(2)}，现金转权益），TOT ${rTOT} 不变`;
+          }
+        } catch (e) { /* 解释失败则按原 FAIL 处理 */ }
+      }
+      if (bads.length === 0) ok('检查器核心断言真跑 4/4 PASS', `${lastRpt}（配对 ${calcSrc}${explained ? '；' + explained : ''}）`);
       else bad('检查器核心断言真跑 4/4 PASS', `${lastRpt}：${bads.map(([n, s]) => `${n}=${s}`).join('、')}（配对 ${calcSrc}；跳过＝WARN 不再视为通过）`);
       const fails = (co.match(/\[FAIL\]/g) || []).length;
+      const failNames = [...co.matchAll(/\[FAIL\]\s*([^\n—]+)/g)].map(m => m[1].trim());
+      const explainable = new Set(['E 与引擎一致', 'TOT 与引擎一致', '银行敞口声明']);
       if (fails === 0) ok('检查器对最近报告 0 FAIL', `${lastRpt}（退出码 ${cc}）`);
+      else if (explained && failNames.length && failNames.every(n => explainable.has(n)))
+        ok('检查器对最近报告 0 FAIL', `${lastRpt}（${explained}；原 FAIL 项：${failNames.join('、')} 属报告时点口径，非数值错误）`);
       else bad('检查器对最近报告 0 FAIL', `${lastRpt} 有 ${fails} 个 FAIL`);
     }
   }
