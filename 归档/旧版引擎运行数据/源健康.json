@@ -1,0 +1,47 @@
+{
+ "updated": "2026/12/29 14:52:09",
+ "sources": {
+  "quote.em": {
+   "failStreak": 0,
+   "lastOkAt": "2026/12/29 14:52:08",
+   "cooldownUntil": null,
+   "failTotal": 1,
+   "lastFailAt": "2026/12/23 14:52:09"
+  },
+  "kline.em": {
+   "failStreak": 1,
+   "lastOkAt": "2026/12/29 14:48:06",
+   "cooldownUntil": null,
+   "failTotal": 5,
+   "lastFailAt": "2026/12/29 14:52:08",
+   "lastErr": "东财日K部分或全部缺失"
+  },
+  "board.em": {
+   "failStreak": 0,
+   "lastOkAt": "2026/12/29 14:52:08",
+   "cooldownUntil": null,
+   "failTotal": 1,
+   "lastFailAt": "2026/12/23 14:52:09"
+  },
+  "nav.em": {
+   "failStreak": 0,
+   "lastOkAt": "2026/12/29 14:52:08",
+   "cooldownUntil": null
+  },
+  "eval.danjuan": {
+   "failStreak": 0,
+   "lastOkAt": "2026/12/29 14:52:09",
+   "cooldownUntil": null
+  },
+  "quote.tx": {
+   "failStreak": 0,
+   "lastOkAt": "2026/12/23 14:52:09",
+   "cooldownUntil": null
+  },
+  "kline.tx": {
+   "failStreak": 0,
+   "lastOkAt": "2026/12/29 14:52:08",
+   "cooldownUntil": null
+  }
+ }
+}
